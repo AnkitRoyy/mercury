@@ -16,6 +16,8 @@ setup(
         glob('launch/*.launch.py')),
         (os.path.join('share', package_name, 'config'),
         glob('config/*.json')),
+        (os.path.join('share', package_name, 'models'),
+        glob('models/*.onnx')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,

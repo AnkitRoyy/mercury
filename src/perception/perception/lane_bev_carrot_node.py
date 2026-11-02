@@ -67,6 +67,9 @@ class LaneBevCarrotNode(Node):
         self.declare_parameter('min_clear_m',             0.70) # safe clearance from laser scan for 80cm bot
         self.declare_parameter('safety_radius',           0.45) # 45cm: accommodates 40cm half-width of 80x80cm bot
         self.declare_parameter('max_carrot_dist_m',       4.0)
+        self.declare_parameter('show_window',             True)
+        self.declare_parameter('show_debug',              True)
+        self.declare_parameter('window_name',             'Mercury UGV - Lane Carrot Tracking')
         
 
         # ── NEW: fallback parameters ───────────────────────────────────────────
@@ -92,6 +95,9 @@ class LaneBevCarrotNode(Node):
         self._min_clear_m     = float(p('min_clear_m'))
         self._safety_r        = float(p('safety_radius'))
         self._max_carrot_dist = float(p('max_carrot_dist_m'))
+        self._show_window     = bool(p('show_window'))
+        self._show_debug      = bool(p('show_debug'))
+        self._win_name        = str(p('window_name'))
 
         self._fallback_dists    = list(p('fallback_dists_m'))
         self._fallback_laterals = list(p('fallback_laterals_m'))
@@ -155,11 +161,14 @@ class LaneBevCarrotNode(Node):
         self.create_subscription(PoseStamped,  '/final_goal',                   self._goal_cb,    10)
         self.create_subscription(Odometry,     '/diff_drive_controller/odom',   self._odom_cb,    10)
         self.create_subscription(Image,        '/camera/image_raw',             self._img_cb,     sq)
+        self.create_subscription(Image,        '/perception/road_mask',         self._road_mask_cb, sq)
         self.create_subscription(OccupancyGrid,'/perception/road_costmap',      self._road_cb,    lq)
         self.create_subscription(LaserScan,    '/scan',                         self._scan_cb,    sq)
         self.create_subscription(OccupancyGrid, '/perception/pothole_costmap', self._pothole_cb, lq)
+        self._last_road_mask = None
 
         self._pub = self.create_publisher(PoseStamped, '/goal_pose', 10)
+        self._carrot_debug_pub = self.create_publisher(Image, '/perception/carrot_debug/image', sq)
         self.create_timer(1.0/rate, self._tick)
         self.get_logger().info(
             f'LaneBevCarrotNode v5 | safe_cost={self._safe_cost_max} '
@@ -188,6 +197,10 @@ class LaneBevCarrotNode(Node):
 
     def _img_cb(self, msg):
         try: self._last_img = self._bridge.imgmsg_to_cv2(msg,'bgr8')
+        except: pass
+
+    def _road_mask_cb(self, msg):
+        try: self._last_road_mask = self._bridge.imgmsg_to_cv2(msg, 'mono8')
         except: pass
 
     def _road_cb(self, msg: OccupancyGrid):
@@ -273,6 +286,28 @@ class LaneBevCarrotNode(Node):
     # ── BEV road fit ───────────────────────────────────────────────────
 
     def _road_fit(self, bev):
+        # 1. Primary: Neural/adaptive road corridor mask (zero-tuning)
+        if self._last_road_mask is not None:
+            try:
+                mask = cv2.warpPerspective(self._last_road_mask, self._M, (self._bev_w, self._bev_h))
+                k = np.ones((5, 5), np.uint8)
+                mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k)
+                h = mask.shape[0]
+                xs, ys = [], []
+                y = h
+                while y > 0:
+                    y0 = max(0, y - self._win_h)
+                    cols = np.where(np.any(mask[y0:y, :] > 128, axis=0))[0]
+                    if len(cols) >= 2:
+                        xs.append(int((int(cols[0]) + int(cols[-1])) / 2))
+                        ys.append((y0 + y) // 2)
+                    y -= self._win_h
+                if len(xs) >= 3:
+                    return np.polyfit(ys, xs, 2)
+            except Exception:
+                pass
+
+        # 2. Secondary Fallback: HSV thresholding from config
         hsv  = cv2.cvtColor(bev, cv2.COLOR_BGR2HSV)
         mask = cv2.inRange(hsv,
             np.array([0,0,self._road_v_min]),
@@ -307,6 +342,180 @@ class LaneBevCarrotNode(Node):
         if not (self._min_proj <= math.hypot(wx-cam_pos[0],wy-cam_pos[1]) <= self._max_proj):
             return None
         return wx, wy
+
+    def _map_to_cam_px(self, wx: float, wy: float, cam_pos: np.ndarray, R_cam: np.ndarray) -> tuple | None:
+        """Project a map-frame ground point (wx, wy, 0.0) into camera image pixel (u, v)."""
+        if cam_pos is None or R_cam is None:
+            return None
+        dp_map = np.array([wx - cam_pos[0], wy - cam_pos[1], -cam_pos[2]], dtype=np.float64)
+        p_link = R_cam.T @ dp_map
+        p_opt = _R_OPT.T @ p_link
+        if p_opt[2] <= 0.05:
+            return None
+        u = int(round(self._cx + (self._fx * p_opt[0]) / p_opt[2]))
+        v = int(round(self._cy + (self._fx * p_opt[1]) / p_opt[2]))
+        return (u, v)
+
+    def _bev_to_cam_px(self, u_bev: float, v_bev: float) -> tuple:
+        """Project BEV pixel (u, v) to camera image pixel (u, v) via M_inv."""
+        pt = cv2.perspectiveTransform(
+            np.array([[[u_bev, v_bev]]], dtype=np.float32), self._M_inv)[0, 0]
+        return (int(round(pt[0])), int(round(pt[1])))
+
+    def _render_and_show_debug(self, bev, fit, carrot, best_bev_pt, mode, rx_map, ry_map, dist_to_goal, cam_pos, R_cam):
+        """Renders live camera view with green road corridor, fitted centerline curve, carrot bullseye, and BEV inset."""
+        if not (self._show_window or self._show_debug):
+            return
+        if self._last_img is None:
+            return
+
+        vis = self._last_img.copy()
+        fh, fw = vis.shape[:2]
+
+        # 1. Overlay Drivable Corridor from Neural Mask
+        if self._last_road_mask is not None:
+            try:
+                rm = self._last_road_mask
+                if rm.shape[:2] != (fh, fw):
+                    rm = cv2.resize(rm, (fw, fh), interpolation=cv2.INTER_NEAREST)
+                green = np.zeros_like(vis)
+                green[rm > 128] = (0, 220, 0)
+                vis = cv2.addWeighted(vis, 0.75, green, 0.35, 0)
+            except Exception:
+                pass
+
+        # 2. Draw 3D-Projected Fitted Centerline Polynomial Curve
+        if fit is not None:
+            poly_cam_pts = []
+            for v in np.linspace(self._bev_h - 1, 0, 35):
+                u = float(np.clip(fit[0] * v**2 + fit[1] * v + fit[2], 0, self._bev_w - 1))
+                cu, cv = self._bev_to_cam_px(u, v)
+                if -50 <= cu < fw + 50 and -50 <= cv < fh + 50:
+                    poly_cam_pts.append((cu, cv))
+            if len(poly_cam_pts) >= 2:
+                cv2.polylines(vis, [np.array(poly_cam_pts, dtype=np.int32)], False, (255, 255, 0), 4, cv2.LINE_AA)
+
+        # 3. Determine Carrot Location in Camera Pixels
+        target_cam_px = None
+        if best_bev_pt is not None:
+            target_cam_px = self._bev_to_cam_px(best_bev_pt[0], best_bev_pt[1])
+        elif carrot is not None and cam_pos is not None and R_cam is not None:
+            target_cam_px = self._map_to_cam_px(carrot[0], carrot[1], cam_pos, R_cam)
+
+        # 4. Draw Carrot Target & Guidance Vector
+        dist_str = ""
+        if carrot is not None:
+            c_dist = math.hypot(carrot[0] - rx_map, carrot[1] - ry_map)
+            dist_str = f" {c_dist:.1f}m"
+
+        if target_cam_px is not None:
+            tx, ty = target_cam_px
+            if 0 <= tx < fw and 0 <= ty < fh:
+                # Guidance arrow from robot forward bottom-center
+                bot_px = (fw // 2, fh - 15)
+                cv2.arrowedLine(vis, bot_px, (tx, ty), (0, 255, 255), 3, tipLength=0.04)
+
+                # Bullseye Target
+                cv2.circle(vis, (tx, ty), 22, (0, 0, 255), 3, cv2.LINE_AA)       # Outer red ring
+                cv2.circle(vis, (tx, ty), 13, (0, 140, 255), -1, cv2.LINE_AA)    # Orange ring
+                cv2.circle(vis, (tx, ty), 5, (255, 255, 255), -1, cv2.LINE_AA)   # White core
+                # Crosshairs
+                cv2.line(vis, (tx - 30, ty), (tx + 30, ty), (0, 0, 255), 2, cv2.LINE_AA)
+                cv2.line(vis, (tx, ty - 30), (tx, ty + 30), (0, 0, 255), 2, cv2.LINE_AA)
+
+                # Floating Tag
+                c_lbl = f"({carrot[0]:.2f}, {carrot[1]:.2f})" if carrot else ""
+                tag = f"CARROT TARGET {c_lbl}{dist_str}"
+                (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.50, 2)
+                bx0 = max(10, min(fw - tw - 20, tx + 18))
+                by0 = max(th + 10, min(fh - 15, ty - 10))
+                cv2.rectangle(vis, (bx0 - 4, by0 - th - 4), (bx0 + tw + 4, by0 + 4), (0, 0, 0), -1)
+                cv2.rectangle(vis, (bx0 - 4, by0 - th - 4), (bx0 + tw + 4, by0 + 4), (0, 0, 255), 1)
+                cv2.putText(vis, tag, (bx0, by0), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 255, 255), 2)
+            else:
+                # Target is outside screen bounds
+                arrow_x = int(np.clip(tx, 40, fw - 40))
+                c_lbl = f"({carrot[0]:.2f}, {carrot[1]:.2f})" if carrot else ""
+                cv2.putText(vis, f"^ CARROT AHEAD {c_lbl}{dist_str} ^",
+                            (max(20, arrow_x - 130), 40), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2)
+
+        # 5. Top-Right Picture-in-Picture (PiP) BEV Inset
+        if bev is not None:
+            try:
+                pip_w, pip_h = 220, 110
+                bev_pip = cv2.resize(bev, (pip_w, pip_h))
+                if fit is not None:
+                    bev_pts = []
+                    for v_pip in np.linspace(pip_h - 1, 0, 25):
+                        v_orig = (v_pip / float(pip_h)) * self._bev_h
+                        u_orig = fit[0] * v_orig**2 + fit[1] * v_orig + fit[2]
+                        u_pip = int(np.clip((u_orig / float(self._bev_w)) * pip_w, 0, pip_w - 1))
+                        bev_pts.append((u_pip, int(v_pip)))
+                    if len(bev_pts) >= 2:
+                        cv2.polylines(bev_pip, [np.array(bev_pts, dtype=np.int32)], False, (255, 255, 0), 2)
+                if best_bev_pt is not None:
+                    cu_pip = int(np.clip((best_bev_pt[0] / float(self._bev_w)) * pip_w, 0, pip_w - 1))
+                    cv_pip = int(np.clip((best_bev_pt[1] / float(self._bev_h)) * pip_h, 0, pip_h - 1))
+                    cv2.circle(bev_pip, (cu_pip, cv_pip), 6, (0, 0, 255), -1)
+                    cv2.circle(bev_pip, (cu_pip, cv_pip), 8, (255, 255, 255), 1)
+
+                px0 = fw - pip_w - 15
+                py0 = 15
+                cv2.rectangle(vis, (px0 - 2, py0 - 2), (px0 + pip_w + 2, py0 + pip_h + 2), (255, 255, 255), 2)
+                vis[py0:py0 + pip_h, px0:px0 + pip_w] = bev_pip
+                cv2.rectangle(vis, (px0, py0), (px0 + pip_w, py0 + 18), (0, 0, 0), -1)
+                cv2.putText(vis, "BEV TOP-DOWN VIEW", (px0 + 5, py0 + 13),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.40, (0, 255, 255), 1)
+            except Exception:
+                pass
+
+        # 6. Top-Left HUD Telemetry Overlay
+        hud_x, hud_y = 15, 15
+        hud_w, hud_h = 360, 105
+        sub = vis[hud_y:hud_y + hud_h, hud_x:hud_x + hud_w]
+        blk = np.zeros_like(sub)
+        vis[hud_y:hud_y + hud_h, hud_x:hud_x + hud_w] = cv2.addWeighted(sub, 0.35, blk, 0.65, 0)
+        cv2.rectangle(vis, (hud_x, hud_y), (hud_x + hud_w, hud_y + hud_h), (80, 80, 80), 1)
+
+        status_color = (0, 255, 0) if "LANE" in mode else ((0, 165, 255) if "FALLBACK" in mode else (0, 255, 255))
+        cv2.putText(vis, f"MODE: {mode}", (hud_x + 10, hud_y + 24),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.58, status_color, 2)
+
+        if carrot is not None:
+            c_dist = math.hypot(carrot[0] - rx_map, carrot[1] - ry_map)
+            cv2.putText(vis, f"CARROT: ({carrot[0]:.2f}, {carrot[1]:.2f})  dist={c_dist:.2f}m",
+                        (hud_x + 10, hud_y + 48), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (240, 240, 240), 1)
+        else:
+            cv2.putText(vis, "CARROT: SEARCHING...", (hud_x + 10, hud_y + 48),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 165, 255), 1)
+
+        if dist_to_goal is not None:
+            cv2.putText(vis, f"GOAL DIST: {dist_to_goal:.2f}m", (hud_x + 10, hud_y + 70),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.48, (200, 200, 200), 1)
+        else:
+            cv2.putText(vis, "GOAL: NONE (Awaiting /final_goal)", (hud_x + 10, hud_y + 70),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, (180, 180, 180), 1)
+
+        cv2.putText(vis, f"BOT: ({rx_map:.2f}, {ry_map:.2f}) | STREAK: {self._streak}",
+                    (hud_x + 10, hud_y + 92), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (160, 160, 160), 1)
+
+        # 7. Show in Window & Publish Topic
+        if self._show_window:
+            try:
+                cv2.namedWindow(self._win_name, cv2.WINDOW_NORMAL)
+                cv2.imshow(self._win_name, vis)
+                cv2.waitKey(1)
+            except Exception as e:
+                self.get_logger().warn(f'cv2.imshow: {e}', throttle_duration_sec=10.0)
+
+        if self._show_debug:
+            try:
+                dbg_msg = self._bridge.cv2_to_imgmsg(vis, encoding='bgr8')
+                dbg_msg.header.stamp = self.get_clock().now().to_msg()
+                dbg_msg.header.frame_id = 'camera_link'
+                self._carrot_debug_pub.publish(dbg_msg)
+            except Exception:
+                pass
 
     def _lateral_clearance(self, wx, wy) -> float:
         """Returns min distance (metres) to nearest lethal cell, capped at 2.0m."""
@@ -398,65 +607,38 @@ class LaneBevCarrotNode(Node):
         self._last_pub_carrot = (carrot[0], carrot[1])
 
     def _tick(self):
-        if self._final_goal is None or self._last_img is None:
+        if self._last_img is None:
             return
         if self._paused:
             return
-        gx = self._final_goal.pose.position.x
-        gy = self._final_goal.pose.position.y
 
         # ── TF: robot in map frame ─────────────────────────────────────
+        rx_map, ry_map, map_yaw = self._robot_x, self._robot_y, self._robot_yaw
         try:
             base_tf = self._tf_buf.lookup_transform(
                 'map', 'base_link', rclpy.time.Time(),
                 timeout=rclpy.duration.Duration(seconds=0.05))
+            bt = base_tf.transform.translation
+            rx_map, ry_map = bt.x, bt.y
+            bq = base_tf.transform.rotation
+            _, _, map_yaw = tf_transformations.euler_from_quaternion(
+                [bq.x, bq.y, bq.z, bq.w])
         except tf2_ros.TransformException:
-            return
+            pass
 
-        bt = base_tf.transform.translation
-        rx_map, ry_map = bt.x, bt.y
-        bq = base_tf.transform.rotation
-        _, _, map_yaw = tf_transformations.euler_from_quaternion(
-            [bq.x, bq.y, bq.z, bq.w])
         fwd = np.array([math.cos(map_yaw), math.sin(map_yaw)])
 
-        dist_to_goal = math.hypot(gx - rx_map, gy - ry_map)
-
-        # ── Goal reached ───────────────────────────────────────────────
-        if dist_to_goal < self._goal_tol:
-            self.get_logger().info(
-                f'Goal reached! (dist={dist_to_goal:.2f}m < {self._goal_tol:.2f}m)')
-            self._final_goal = None
-            self._streak = 0
-            self._goal_reached = True
-            self._last_pub_carrot = None
-            return
-
-        if self._goal_reached:
-            return
-
-        # ── PROXIMITY ZONE: skip all BEV/fallback, pin carrot to goal ──
-        proximity_threshold = max(self._goal_tol * 2.5, self._carrot_dist * 0.8)
-        if dist_to_goal < proximity_threshold:
-            carrot = (gx, gy)
-            self.get_logger().info(
-                f'[proximity] dist={dist_to_goal:.2f}m < {proximity_threshold:.2f}m → pinning carrot to goal',
-                throttle_duration_sec=1.0)
-            if self._should_publish(carrot, is_final=True):
-                self._publish_carrot(carrot, rx_map, ry_map, is_final=True)
-            return
-
         # ── Camera TF ──────────────────────────────────────────────────
+        cam_pos, R_cam = None, None
         try:
             cam_tf = self._tf_buf.lookup_transform(
                 'map', 'camera_link', rclpy.time.Time(),
                 timeout=rclpy.duration.Duration(seconds=0.05))
+            t = cam_tf.transform.translation
+            cam_pos = np.array([t.x, t.y, t.z])
+            R_cam   = _qrot(cam_tf.transform.rotation)
         except tf2_ros.TransformException:
-            return
-
-        t       = cam_tf.transform.translation
-        cam_pos = np.array([t.x, t.y, t.z])
-        R_cam   = _qrot(cam_tf.transform.rotation)
+            pass
 
         # ── BEV lane fit ───────────────────────────────────────────────
         bev   = cv2.warpPerspective(self._last_img, self._M, (self._bev_w, self._bev_h))
@@ -474,77 +656,153 @@ class LaneBevCarrotNode(Node):
             if age > self._fit_cache_sec or drift > 0.3:
                 fit = None
 
-        carrot     = None
-        best_score = float('inf')
+        carrot      = None
+        best_bev_pt = None
+        best_score  = float('inf')
+        mode        = "IDLE"
+        dist_to_goal = None
 
-        if fit is not None:
-            for v in np.linspace(self._bev_h-1, 0, self._n_samples):
-                u  = float(np.clip(fit[0]*v**2 + fit[1]*v + fit[2], 0, self._bev_w-1))
-                pt = self._bev_to_ground(u, v, cam_pos, R_cam)
-                if pt is None: continue
-                dp          = np.array([pt[0]-rx_map, pt[1]-ry_map])
-                dist_to_pt  = math.hypot(*dp)
-                dp_from_cam = np.array([pt[0]-cam_pos[0], pt[1]-cam_pos[1]])
-                if np.dot(fwd, dp_from_cam) <= 0:      continue
-                if dist_to_pt < self._min_proj:         continue
-                if dist_to_pt > self._max_carrot_dist:  continue
-                if dist_to_pt > dist_to_goal:           continue  # never past goal
-                if not self._is_safe(pt[0], pt[1]):     continue
-                clearance = self._lateral_clearance(pt[0], pt[1])
-                score = abs(dist_to_pt - self._carrot_dist) - 0.5 * clearance
-                if score < best_score:
-                    best_score = score; carrot = pt
+        if self._final_goal is not None:
+            gx = self._final_goal.pose.position.x
+            gy = self._final_goal.pose.position.y
+            dist_to_goal = math.hypot(gx - rx_map, gy - ry_map)
 
-        # ── Fallback chain towards _final_goal ─────────────────────────
-        goal_dx = gx - rx_map
-        goal_dy = gy - ry_map
-        goal_dist = math.hypot(goal_dx, goal_dy)
+            # ── Goal reached ───────────────────────────────────────────
+            if dist_to_goal < self._goal_tol:
+                self.get_logger().info(
+                    f'Goal reached! (dist={dist_to_goal:.2f}m < {self._goal_tol:.2f}m)')
+                self._final_goal = None
+                self._streak = 0
+                self._goal_reached = True
+                self._last_pub_carrot = None
+                mode = "GOAL REACHED"
+                self._render_and_show_debug(bev, fit, None, None, mode, rx_map, ry_map, dist_to_goal, cam_pos, R_cam)
+                return
 
-        if carrot is None:
-            self._streak += 1
-            if goal_dist > 1e-3:
-                goal_yaw = math.atan2(goal_dy, goal_dx)
-                goal_fwd = np.array([math.cos(goal_yaw), math.sin(goal_yaw)])
-                carrot = self._fallback_carrot(rx_map, ry_map, goal_fwd, goal_yaw, goal_dist)
+            if self._goal_reached:
+                mode = "GOAL REACHED"
+                self._render_and_show_debug(bev, fit, None, None, mode, rx_map, ry_map, dist_to_goal, cam_pos, R_cam)
+                return
 
-            # If still no safe intermediate carrot, pass final goal directly to Nav2.
-            # Nav2's SmacPlanner2D (A*) will plan the complete path around obstacles.
-            if carrot is None:
+            # ── PROXIMITY ZONE: skip all BEV/fallback, pin carrot to goal ──
+            proximity_threshold = max(self._goal_tol * 2.5, self._carrot_dist * 0.8)
+            if dist_to_goal < proximity_threshold:
                 carrot = (gx, gy)
-        else:
-            self._streak = 0
-
-        # ── GATE: ensure carrot makes progress towards goal and does not overshoot ──
-        if goal_dist > 1e-3:
-            goal_dir = np.array([goal_dx / goal_dist, goal_dy / goal_dist])
-            c_vec = np.array([carrot[0] - rx_map, carrot[1] - ry_map])
-            c_dist = math.hypot(c_vec[0], c_vec[1])
-            proj_dist = float(np.dot(c_vec, goal_dir))
-
-            # If carrot is in opposite hemisphere (behind robot relative to goal), snap to goal
-            if proj_dist <= 0.0:
-                self.get_logger().warn(
-                    f'[gate] Candidate carrot ({carrot[0]:.2f}, {carrot[1]:.2f}) was behind goal vector! '
-                    f'Snapping to goal ({gx:.2f}, {gy:.2f}).',
+                mode = "PROXIMITY_SNAP"
+                self.get_logger().info(
+                    f'[proximity] dist={dist_to_goal:.2f}m < {proximity_threshold:.2f}m → pinning carrot to goal',
                     throttle_duration_sec=1.0)
-                carrot = (gx, gy)
-            # If carrot overshoots the goal distance, snap to exact goal
-            elif proj_dist > goal_dist or c_dist > goal_dist:
-                carrot = (gx, gy)
-        else:
-            carrot = (gx, gy)
+                if self._should_publish(carrot, is_final=True):
+                    self._publish_carrot(carrot, rx_map, ry_map, is_final=True)
+                self._render_and_show_debug(bev, fit, carrot, None, mode, rx_map, ry_map, dist_to_goal, cam_pos, R_cam)
+                return
 
-        is_final = (carrot[0] == gx and carrot[1] == gy)
-        if self._should_publish(carrot, is_final=is_final):
-            self._publish_carrot(carrot, rx_map, ry_map, is_final=is_final)
+            # ── BEV lane fit sampling ───────────────────────────────────
+            if fit is not None and cam_pos is not None and R_cam is not None:
+                for v in np.linspace(self._bev_h-1, 0, self._n_samples):
+                    u  = float(np.clip(fit[0]*v**2 + fit[1]*v + fit[2], 0, self._bev_w-1))
+                    pt = self._bev_to_ground(u, v, cam_pos, R_cam)
+                    if pt is None: continue
+                    dp          = np.array([pt[0]-rx_map, pt[1]-ry_map])
+                    dist_to_pt  = math.hypot(*dp)
+                    dp_from_cam = np.array([pt[0]-cam_pos[0], pt[1]-cam_pos[1]])
+                    if np.dot(fwd, dp_from_cam) <= 0:      continue
+                    if dist_to_pt < self._min_proj:         continue
+                    if dist_to_pt > self._max_carrot_dist:  continue
+                    if dist_to_pt > dist_to_goal:           continue  # never past goal
+                    if not self._is_safe(pt[0], pt[1]):     continue
+                    clearance = self._lateral_clearance(pt[0], pt[1])
+                    score = abs(dist_to_pt - self._carrot_dist) - 0.5 * clearance
+                    if score < best_score:
+                        best_score = score
+                        carrot = pt
+                        best_bev_pt = (u, v)
+                        mode = "LANE_FIT"
+
+            # ── Fallback chain towards _final_goal ─────────────────────
+            goal_dx = gx - rx_map
+            goal_dy = gy - ry_map
+            goal_dist = math.hypot(goal_dx, goal_dy)
+
+            if carrot is None:
+                self._streak += 1
+                if goal_dist > 1e-3:
+                    goal_yaw = math.atan2(goal_dy, goal_dx)
+                    goal_fwd = np.array([math.cos(goal_yaw), math.sin(goal_yaw)])
+                    carrot = self._fallback_carrot(rx_map, ry_map, goal_fwd, goal_yaw, goal_dist)
+                    if carrot is not None:
+                        mode = "FALLBACK_SWEEP"
+
+                # If still no safe intermediate carrot, only use final goal if it is inside the safe track
+                if carrot is None:
+                    if self._is_safe(gx, gy):
+                        carrot = (gx, gy)
+                        mode = "DIRECT_GOAL"
+                    else:
+                        # Final goal is currently blocked or outside track: hold last safe carrot or straight crawl
+                        if self._last_pub_carrot is not None and self._is_safe(self._last_pub_carrot[0], self._last_pub_carrot[1]):
+                            carrot = self._last_pub_carrot
+                            mode = "HOLD_LAST_SAFE"
+                        else:
+                            carrot = (rx_map, ry_map)
+                            mode = "HOLD_POSITION"
+            else:
+                self._streak = 0
+
+            # ── GATE: ensure carrot makes progress towards goal and does not overshoot ──
+            if goal_dist > 1e-3 and carrot is not None:
+                goal_dir = np.array([goal_dx / goal_dist, goal_dy / goal_dist])
+                c_vec = np.array([carrot[0] - rx_map, carrot[1] - ry_map])
+                c_dist = math.hypot(c_vec[0], c_vec[1])
+                proj_dist = float(np.dot(c_vec, goal_dir))
+
+                # If carrot is in opposite hemisphere (behind robot relative to goal), snap to goal
+                if proj_dist <= 0.0:
+                    self.get_logger().warn(
+                        f'[gate] Candidate carrot ({carrot[0]:.2f}, {carrot[1]:.2f}) was behind goal vector! '
+                        f'Snapping to goal ({gx:.2f}, {gy:.2f}).',
+                        throttle_duration_sec=1.0)
+                    carrot = (gx, gy)
+                    mode = "GATE_SNAP_GOAL"
+                # If carrot overshoots the goal distance, snap to exact goal
+                elif proj_dist > goal_dist or c_dist > goal_dist:
+                    carrot = (gx, gy)
+                    mode = "GATE_SNAP_GOAL"
+            elif carrot is None:
+                carrot = (gx, gy)
+                mode = "DIRECT_GOAL"
+
+            is_final = (carrot[0] == gx and carrot[1] == gy)
+            if self._should_publish(carrot, is_final=is_final):
+                self._publish_carrot(carrot, rx_map, ry_map, is_final=is_final)
+        else:
+            # No final goal set yet: preview prospective carrot along fitted lane centerline
+            mode = "PREVIEW (NO GOAL)"
+            if fit is not None:
+                v_prev = self._bev_h * 0.45
+                u_prev = float(np.clip(fit[0]*v_prev**2 + fit[1]*v_prev + fit[2], 0, self._bev_w-1))
+                best_bev_pt = (u_prev, v_prev)
+                if cam_pos is not None and R_cam is not None:
+                    carrot = self._bev_to_ground(u_prev, v_prev, cam_pos, R_cam)
+
+        # ── Render Visual Debug Window ─────────────────────────────────
+        self._render_and_show_debug(bev, fit, carrot, best_bev_pt, mode, rx_map, ry_map, dist_to_goal, cam_pos, R_cam)
 
 
 def main(args=None):
     rclpy.init(args=args)
     node = LaneBevCarrotNode()
-    try: rclpy.spin(node)
-    except KeyboardInterrupt: pass
-    finally: node.destroy_node(); rclpy.shutdown()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            cv2.destroyAllWindows()
+        except Exception:
+            pass
+        node.destroy_node()
+        rclpy.shutdown()
 
 if __name__ == '__main__':
     main()
