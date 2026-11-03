@@ -414,10 +414,25 @@ def process_frame(frame, p, M, M_inv, bev_w, bev_h, src_poly,
     tracking_mode = "IDLE"
     best_diff = float("inf")
 
-    # Mode A: If lane polynomial fit exists, sample along centerline
-    if fit is not None:
+    # Mode A: If lane polynomial fit exists, sample along centerline strictly within drive zone
+    if fit is not None and bev_mask is not None:
         for v in np.linspace(bev_h - 1, 0, 50):
-            u = float(np.clip(fit[0] * v**2 + fit[1] * v + fit[2], 0, bev_w - 1))
+            vi = int(round(v))
+            if not (0 <= vi < bev_h):
+                continue
+            cols = np.where(bev_mask[vi, :] > 128)[0]
+            if len(cols) < 5:
+                continue
+            u_left = float(cols[0])
+            u_right = float(cols[-1])
+            u_center = (u_left + u_right) / 2.0
+            margin = max(4.0, (u_right - u_left) * 0.12)
+            u_min = u_left + margin
+            u_max = u_right - margin
+            u_fit = float(fit[0] * v**2 + fit[1] * v + fit[2])
+            u = float(np.clip(u_fit, u_min, u_max)) if u_min < u_max else float(u_center)
+            if bev_mask[vi, int(round(u))] < 128:
+                continue
             pt_ground = bev_to_ground(u, v, M_inv, cx, cy, fx, DEFAULT_CAM_POS, R_cam)
             if pt_ground is None:
                 continue
@@ -433,11 +448,18 @@ def process_frame(frame, p, M, M_inv, bev_w, bev_h, src_poly,
                 carrot_cam_px = bev_to_cam_px(u, v, M_inv)
                 tracking_mode = "LANE_FIT"
 
-    # Mode B: Proximity Snap or Fallback Goal
+    # Mode B: Proximity Snap or Fallback Goal (only if goal is within drivable corridor)
     if carrot is None or dist_to_goal <= p["carrot_dist_m"] * 0.9:
-        carrot = (goal_wx, goal_wy)
-        carrot_cam_px = ground_to_cam_px(goal_wx, goal_wy, cx, cy, fx, DEFAULT_CAM_POS, R_cam)
-        tracking_mode = "GOAL_SNAP" if dist_to_goal <= p["carrot_dist_m"] * 0.9 else "FALLBACK_GOAL"
+        cand_cam = ground_to_cam_px(goal_wx, goal_wy, cx, cy, fx, DEFAULT_CAM_POS, R_cam)
+        goal_in_drive_zone = False
+        if cand_cam is not None:
+            gx_px, gy_px = cand_cam
+            if 0 <= gx_px < fw and 0 <= gy_px < fh and drivable_mask is not None:
+                goal_in_drive_zone = bool(drivable_mask[gy_px, gx_px] > 128)
+        if goal_in_drive_zone:
+            carrot = (goal_wx, goal_wy)
+            carrot_cam_px = cand_cam
+            tracking_mode = "GOAL_SNAP" if dist_to_goal <= p["carrot_dist_m"] * 0.9 else "FALLBACK_GOAL"
 
     # 6. Render Live Camera View with Augmented Overlays
     vis = frame.copy()

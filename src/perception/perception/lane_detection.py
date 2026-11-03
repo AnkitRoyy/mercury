@@ -31,8 +31,8 @@ class LaneDetectionNode(Node):
 
         # ── Parameters ─────────────────────────────────────────────────────
         self.declare_parameter('image_topic',         '/camera/image_raw')
-        self.declare_parameter('show_debug',           True)
-        self.declare_parameter('show_window',          True)
+        self.declare_parameter('show_debug',           False)
+        self.declare_parameter('show_window',          False)
         self.declare_parameter('ema_alpha',            0.40)
         self.declare_parameter('roi_top_frac',         0.35)
 
@@ -190,8 +190,8 @@ class LaneDetectionNode(Node):
 
         # 4. Publish ROS topics
         err_msg = Float32(data=float(self._ema_error))
-        vis_msg = Bool(data=lane_visible)
-        both_msg = Bool(data=both_visible)
+        vis_msg = Bool(data=bool(lane_visible))
+        both_msg = Bool(data=bool(both_visible))
 
         self.error_pub.publish(err_msg)
         self.visible_pub.publish(vis_msg)

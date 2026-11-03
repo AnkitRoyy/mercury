@@ -45,23 +45,23 @@ controller_server:
     FollowPath:
       plugin: "dwb_core::DWBLocalPlanner"
 
-      min_vel_x: 0.15           # No reversing during path following (prevents 180° spin-and-reverse)
-      max_vel_x: 0.22
-      max_vel_theta: 0.65       # Increased from 0.45 -> ~37 deg/sec for agile, responsive turning
+      min_vel_x: 0.0            # 0.0 allows in-place rotation for diff-drive to align with path
+      max_vel_x: 0.20           # Controlled track following speed
+      max_vel_theta: 0.65       # Responsive steering for agile track turning
 
       min_speed_xy: 0.0
-      max_speed_xy: 0.22
+      max_speed_xy: 0.20
       min_speed_theta: 0.0
 
       acc_lim_x: 0.8
-      acc_lim_theta: 1.2        # Increased from 0.8 -> quick evasive steering without sluggish delay
+      acc_lim_theta: 1.2        # Responsive evasive steering
       decel_lim_x: -2.0
       decel_lim_theta: -1.2     # Controlled rotational deceleration
 
       vx_samples: 20
       vtheta_samples: 35
 
-      sim_time: 4.0             # 4.0s @ 0.22m/s = 0.88m (projects 48cm ahead of 80cm bot front edge)
+      sim_time: 1.8             # 1.8s trajectory rollout prevents false future collision rejections
       linear_granularity: 0.05
       angular_granularity: 0.025
 
@@ -78,13 +78,13 @@ controller_server:
         - GoalDist
 
       # Obstacle avoidance vs Path following balance
-      BaseObstacle.scale: 4.0
-      ObstacleFootprint.scale: 8.0   # Explicitly checks rectangular footprint & tyres along trajectory
-      PathAlign.scale: 8.0           # Lowered from 12.0 so controller deviates proactively around obstacles
-      PathDist.scale: 8.0            # Lowered from 12.0 so controller deviates proactively around obstacles
-      GoalAlign.scale: 10.0
-      GoalDist.scale: 10.0
-      RotateToGoal.scale: 10.0       # Calmed -> prevents forcing in-place turn if tail could swing into obstacle
+      BaseObstacle.scale: 2.0
+      ObstacleFootprint.scale: 2.0   # Explicitly checks rectangular footprint & tyres along trajectory
+      PathAlign.scale: 10.0          # Keeps robot well-aligned with planned road centerline path
+      PathDist.scale: 12.0           # Strongly hugs the path
+      GoalAlign.scale: 8.0
+      GoalDist.scale: 8.0
+      RotateToGoal.scale: 5.0        # Smooth orientation convergence at goal without deadlock
 
 behavior_server:
   ros__parameters:

@@ -23,7 +23,7 @@ REALSENSE_SERIAL = ''
 #   backlight_compensation   : 0–7               (default=0)
 #   power_line_frequency     : 0=off,1=50Hz,2=60Hz (default=1)
 
-CAM_DEVICE  = '/dev/video8'
+CAM_DEVICE  = '/dev/video2'
 CAM_WIDTH   = 640
 CAM_HEIGHT  = 480
 CAM_FPS     = 30
@@ -31,6 +31,7 @@ CAM_FORMAT  = 'yuyv2rgb'    # stable on Jazzy; switch to mjpeg2rgb once bug is r
 
 PRE_CTRLS = [
     'auto_exposure=1',              # 1=manual
+    
     'exposure_time_absolute=20',    # 100µs units; 20=2ms — daytime outdoor tuned
     'focus_automatic_continuous=0', # fixed focus
 ]
@@ -102,6 +103,11 @@ def generate_launch_description():
         default_value='false',
         description='Publish odom->base_link TF directly from wheel_odom_node (keep false when EKF is active)'
     )
+    swap_motors_arg = DeclareLaunchArgument(
+        'swap_motors',
+        default_value='false',
+        description='Swap left and right motor channels if physically wired inverted'
+    )
 
     lidar = Node(
         package='rplidar_ros',
@@ -151,6 +157,7 @@ def generate_launch_description():
             'serial_baud':      115200,
             'enable_serial':    True,
             'enable_debug':     True,
+            'swap_motors':      LaunchConfiguration('swap_motors'),
         }],
     )
 
@@ -189,6 +196,7 @@ def generate_launch_description():
         lidar_serial_port_arg, lidar,
         esp32_s3_serial_port_arg,
         publish_odom_tf_arg,
+        swap_motors_arg,
         esp32_s3,
         odom,
         gps_serial_port_arg, gps,

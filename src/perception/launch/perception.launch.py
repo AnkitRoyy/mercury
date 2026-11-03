@@ -19,7 +19,8 @@ def generate_launch_description():
         parameters=[{
             'use_sim_time':       use_sim_time,
             'image_topic':        '/camera/image_raw',
-            'show_debug':         True,
+            'show_debug':         False,
+            'show_window':        False,
 
             'roi_top_frac':       0.35,
 

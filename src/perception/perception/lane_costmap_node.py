@@ -1,4 +1,5 @@
 """
+
 lane_costmap_node.py (v6 — Neural Semantic Perception & Adaptive Contrast)
 --------------------------------------------------------------------------
 Zero-tuning, illumination-invariant road costmap generator for Mercury UGV.
@@ -125,6 +126,8 @@ class LaneCostmapNode(Node):
         self._hough_max_gap  = float(_p('hough_max_gap'))
         self._hough_thresh   = int(_p('hough_threshold'))
         self._min_span_frac  = float(_p('min_span_frac'))
+        self._white_v_min    = int(_p('white_v_min'))
+        self._white_s_max    = int(_p('white_s_max'))
 
         # ── Grid & Optics ───────────────────────────────────────────────────
         self._grid_w = int(round(map_w_m  / self._res))
@@ -163,7 +166,7 @@ class LaneCostmapNode(Node):
         self._map_pub = self.create_publisher(
             OccupancyGrid, '/perception/road_costmap', latched_qos)
         self._road_mask_pub = self.create_publisher(
-            Image, '/perception/road_mask', latched_qos)
+            Image, '/perception/road_mask', sensor_qos)
         self._debug_pub = self.create_publisher(
             Image, '/perception/lane_debug/image', sensor_qos)
 
@@ -272,8 +275,9 @@ class LaneCostmapNode(Node):
 
     def _detect_lines(self, frame: np.ndarray, pred_classes: np.ndarray):
         """
-        Extracts lane boundaries using semantic marks + curbs + adaptive Top-Hat.
-        Returns (left_fit, right_fit, roi_y, roi_h, fw, drivable_mask, debug_mask).
+        Extracts lane boundaries using semantic marks + curbs + adaptive Top-Hat + HSV white lines.
+        Tracks boundary profiles row-by-row so curves and straight roads are followed cleanly.
+        Returns (left_profile, right_profile, roi_y, roi_h, fw, drivable_corridor, closed_mask).
         """
         fh, fw = frame.shape[:2]
         roi_y  = int(fh * self._roi_top)
@@ -285,7 +289,15 @@ class LaneCostmapNode(Node):
         # 1. Neural detections: Markings (3) and Curbs (2)
         neural_markings = ((roi_pred == 3) | (roi_pred == 2)).astype(np.uint8) * 255
 
-        # 2. Adaptive illumination-invariant Top-Hat on road surface (rejects grass/foliage)
+        # 2. HSV white detection for white lines on asphalt
+        hsv_roi = cv2.cvtColor(roi_frame, cv2.COLOR_BGR2HSV)
+        white_hsv = cv2.inRange(
+            hsv_roi,
+            np.array([0, 0, self._white_v_min]),
+            np.array([180, self._white_s_max, 255])
+        )
+
+        # 3. Adaptive Top-Hat on road surface
         gray_roi = cv2.cvtColor(roi_frame, cv2.COLOR_BGR2GRAY)
         tophat = cv2.morphologyEx(
             gray_roi, cv2.MORPH_TOPHAT,
@@ -295,94 +307,96 @@ class LaneCostmapNode(Node):
         p90 = np.percentile(tophat_road[tophat_road > 0], 85) if np.any(tophat_road > 0) else 40.0
         bright_stripes = ((tophat_road > max(25.0, p90))).astype(np.uint8) * 255
 
-        # Merge evidence
+        # Merge evidence of white lane boundaries and curbs
         raw_boundary_mask = cv2.bitwise_or(neural_markings, bright_stripes)
+        raw_boundary_mask = cv2.bitwise_or(raw_boundary_mask, white_hsv)
 
-        # 3. Filter pothole / round blobs
+        # Filter pothole / round blobs
         clean_boundary_mask = self._filter_blobs(raw_boundary_mask)
 
-        # 4. Bridge gaps in dashes
+        # Bridge gaps in dashes
         k = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 25))
         closed_mask = cv2.morphologyEx(clean_boundary_mask, cv2.MORPH_CLOSE, k)
 
-        # 5. Canny & Hough
-        edges = cv2.Canny(closed_mask, 30, 100)
-        lines = cv2.HoughLinesP(
-            edges, 1, np.pi / 180,
-            threshold=self._hough_thresh,
-            minLineLength=self._hough_min_len,
-            maxLineGap=self._hough_max_gap)
+        # Clean road mask from neural predictions
+        drivable_road = ((pred_classes == 1) | (pred_classes == 3)).astype(np.uint8) * 255
+        kernel_clean = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
+        drivable_clean = cv2.morphologyEx(drivable_road, cv2.MORPH_CLOSE, kernel_clean)
 
-        left_segs, right_segs = [], []
-        if lines is not None:
-            for ln in lines:
-                x1, y1, x2, y2 = ln[0]
-                if x2 == x1:
-                    continue
-                slope = abs((y2 - y1) / float(x2 - x1))
-                if not (0.2 <= slope <= 4.0):
-                    continue
-                length = float(np.hypot(x2 - x1, y2 - y1))
-                if (x1 + x2) / 2.0 < img_cx:
-                    left_segs.append((x1, y1, x2, y2, length))
-                else:
-                    right_segs.append((x1, y1, x2, y2, length))
+        # White line evidence on and bordering road
+        white_lines = cv2.bitwise_or(neural_markings, white_hsv)
+        white_lines = cv2.bitwise_and(white_lines, cv2.dilate(drivable_clean[roi_y:fh, :], kernel_clean, iterations=2))
 
-        def _fit(segs):
-            if not segs:
-                return None
-            ms, bs, ws = [], [], []
-            y_vals = []
-            for (x1, y1, x2, y2, w) in segs:
-                dx = float(x2 - x1)
-                if dx == 0:
-                    continue
-                m = (y2 - y1) / dx
-                ms.append(m)
-                bs.append(y1 - m * x1)
-                ws.append(w)
-                y_vals.extend([y1, y2])
-            if not ms:
-                return None
-            if self._min_span_frac > 0.0 and y_vals:
-                y_span = max(y_vals) - min(y_vals)
-                if y_span < self._min_span_frac * roi_h:
-                    return None
-            tw = sum(ws)
-            m_av = sum(m * w for m, w in zip(ms, ws)) / tw
-            b_av = sum(b * w for b, w in zip(bs, ws)) / tw
-            return (m_av, b_av) if abs(m_av) > 1e-6 else None
+        # 4. Extract left and right white lane line pixels
+        bottom_road_y = roi_y
+        for y in range(fh - 1, roi_y, -1):
+            if np.count_nonzero(drivable_clean[y, :]) > 30:
+                bottom_road_y = y
+                break
 
-        left_fit  = _fit(left_segs)
-        right_fit = _fit(right_segs)
+        mid_x = fw // 2
+        l_mask = white_lines[:(bottom_road_y - roi_y), :mid_x]
+        r_mask = white_lines[:(bottom_road_y - roi_y), mid_x:]
 
-        # 6. Drivable corridor construction:
-        # Full frame binary mask (255 inside corridor, 0 outside/walls)
+        l_pts = np.where(l_mask > 0)
+        r_pts = np.where(r_mask > 0)
+
+        # Fit true linear perspective lines (x = m * y + b) through white lane markings
+        p_left = None
+        p_right = None
+        nom_half_w = fw * 0.28
+
+        if len(l_pts[0]) >= 30:
+            l_ys = l_pts[0] + roi_y
+            l_xs = l_pts[1]
+            p_left = np.polyfit(l_ys, l_xs, 1)
+
+        if len(r_pts[0]) >= 30:
+            r_ys = r_pts[0] + roi_y
+            r_xs = r_pts[1] + mid_x
+            p_right = np.polyfit(r_ys, r_xs, 1)
+
+        if p_left is None and p_right is not None:
+            p_left = np.array([p_right[0], p_right[1] - 2 * nom_half_w])
+        elif p_right is None and p_left is not None:
+            p_right = np.array([p_left[0], p_left[1] + 2 * nom_half_w])
+        elif p_left is None and p_right is None:
+            p_left = np.array([-0.8, img_cx - nom_half_w])
+            p_right = np.array([0.8, img_cx + nom_half_w])
+
+        left_profile = np.zeros(roi_h, dtype=np.float32)
+        right_profile = np.zeros(roi_h, dtype=np.float32)
+        left_poly = []
+        right_poly = []
+
+        for y in range(roi_h):
+            full_y = roi_y + y
+            if full_y <= bottom_road_y:
+                lx = float(np.clip(p_left[0] * full_y + p_left[1], 0, fw - 1))
+                rx = float(np.clip(p_right[0] * full_y + p_right[1], 0, fw - 1))
+                if rx <= lx + 20:
+                    lx = img_cx - nom_half_w
+                    rx = img_cx + nom_half_w
+                left_poly.append((int(round(lx)), full_y))
+                right_poly.append((int(round(rx)), full_y))
+            elif y > 0:
+                lx = left_profile[y - 1]
+                rx = right_profile[y - 1]
+            else:
+                lx = img_cx - nom_half_w
+                rx = img_cx + nom_half_w
+
+            left_profile[y] = lx
+            right_profile[y] = rx
+
+        # 5. Drivable corridor construction:
+        # Strictly between left and right white lane boundaries
         drivable_corridor = np.zeros((fh, fw), dtype=np.uint8)
-        # Neural road area
-        road_pixels = (pred_classes == 1)
-        drivable_corridor[road_pixels] = 255
+        if len(left_poly) >= 2 and len(right_poly) >= 2:
+            poly_pts = np.array(left_poly + right_poly[::-1], dtype=np.int32)
+            cv2.fillPoly(drivable_corridor, [poly_pts], 255)
 
-        # If fits exist, define corridor strictly between left and right lines
-        poly_pts = []
-        if left_fit and right_fit:
-            y_eval = np.linspace(roi_y, fh - 1, 15)
-            l_pts = [((y - roi_y - left_fit[1]) / left_fit[0], y) for y in y_eval]
-            r_pts = [((y - roi_y - right_fit[1]) / right_fit[0], y) for y in reversed(y_eval)]
-            all_pts = np.array(l_pts + r_pts, dtype=np.int32)
-            cv2.fillPoly(drivable_corridor, [all_pts], 255)
-        elif left_fit:
-            # Left line visible: corridor extends half lane width right of line
-            for y_roi in range(0, roi_h, 4):
-                lx = int(np.clip((y_roi - left_fit[1]) / left_fit[0], 0, fw - 1))
-                drivable_corridor[y_roi + roi_y, lx:min(fw, lx + 300)] = 255
-        elif right_fit:
-            # Right line visible: corridor extends half lane width left of line
-            for y_roi in range(0, roi_h, 4):
-                rx = int(np.clip((y_roi - right_fit[1]) / right_fit[0], 0, fw - 1))
-                drivable_corridor[y_roi + roi_y, max(0, rx - 300):rx] = 255
-
-        return left_fit, right_fit, roi_y, roi_h, fw, drivable_corridor, closed_mask
+        return left_profile, right_profile, roi_y, roi_h, fw, drivable_corridor, white_lines
 
     def _project(self, u, v, cam_pos, R_map, robot_pos, robot_fwd):
         """Ray-casts image pixel (u, v) into ground (z=0) in map frame."""
@@ -435,7 +449,21 @@ class LaneCostmapNode(Node):
             self.get_logger().warn(f'cv_bridge: {e}')
             return
 
-        # Lookup camera & robot TF
+        # Run Neural Segmentation & Line Detection
+        pred_classes = self._infer_semantic_mask(frame)
+
+        left_profile, right_profile, roi_y, roi_h, fw, drivable_mask, closed_mask = \
+            self._detect_lines(frame, pred_classes)
+
+        # Publish clean drivable mask for carrot follower immediately
+        try:
+            road_mask_msg = self._bridge.cv2_to_imgmsg(drivable_mask, encoding='mono8')
+            road_mask_msg.header = msg.header
+            self._road_mask_pub.publish(road_mask_msg)
+        except Exception:
+            pass
+
+        # Lookup camera & robot TF for 3D Costmap Projection
         try:
             cam_tf = self._tf_buf.lookup_transform(
                 'map', 'camera_link', rclpy.time.Time(),
@@ -455,54 +483,35 @@ class LaneCostmapNode(Node):
         R_rob     = _quat_to_rot(rob_tf.transform.rotation)
         robot_fwd = (R_rob @ np.array([1.0, 0.0, 0.0]))[:2]
 
-        # Run Neural Segmentation
-        pred_classes = self._infer_semantic_mask(frame)
-
-        left_fit, right_fit, roi_y, roi_h, fw, drivable_mask, closed_mask = \
-            self._detect_lines(frame, pred_classes)
-
-        # Publish clean drivable mask for carrot follower
-        try:
-            road_mask_msg = self._bridge.cv2_to_imgmsg(drivable_mask, encoding='mono8')
-            road_mask_msg.header = msg.header
-            self._road_mask_pub.publish(road_mask_msg)
-        except Exception:
-            pass
-
         # ── Paint Costmap with Solid Lethal Boundaries ───────────────────────
         step = max(1, roi_h // max(1, self._sample_rows))
         roi_sample_end = int(roi_h * 0.75)
 
         for y_roi in range(0, roi_sample_end, step):
             y_full = float(y_roi + roi_y)
-            lx = rx = None
-            if left_fit:
-                lx = float(np.clip((y_roi - left_fit[1]) / left_fit[0], 0.0, fw - 1.0))
-            if right_fit:
-                rx = float(np.clip((y_roi - right_fit[1]) / right_fit[0], 0.0, fw - 1.0))
+            lx = float(left_profile[y_roi])
+            rx = float(right_profile[y_roi])
 
             # Mark left boundary lethal wall extending outwards
-            if lx is not None:
-                for du in range(0, self._lethal_px * 2, 4):
-                    cell = self._project(lx - du, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
-                    if cell:
-                        self._mark(cell[0], cell[1], 100)
+            for du in range(0, self._lethal_px * 2, 4):
+                cell = self._project(lx - du, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
+                if cell:
+                    self._mark(cell[0], cell[1], 100)
 
             # Mark right boundary lethal wall extending outwards
-            if rx is not None:
-                for du in range(0, self._lethal_px * 2, 4):
-                    cell = self._project(rx + du, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
-                    if cell:
-                        self._mark(cell[0], cell[1], 100)
+            for du in range(0, self._lethal_px * 2, 4):
+                cell = self._project(rx + du, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
+                if cell:
+                    self._mark(cell[0], cell[1], 100)
 
             # Mark interior drivable corridor as free space (0)
-            inner_lx = (lx + self._lethal_px) if lx is not None else (max(0.0, rx - 350.0) if rx is not None else 0.0)
-            inner_rx = (rx - self._lethal_px) if rx is not None else (min(float(fw), lx + 350.0) if lx is not None else float(fw))
-
-            for u in np.arange(inner_lx, inner_rx, 8.0):
-                cell = self._project(u, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
-                if cell:
-                    self._mark(cell[0], cell[1], 0)
+            inner_lx = lx + self._lethal_px
+            inner_rx = rx - self._lethal_px
+            if inner_rx > inner_lx:
+                for u in np.arange(inner_lx, inner_rx, 8.0):
+                    cell = self._project(u, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
+                    if cell:
+                        self._mark(cell[0], cell[1], 0)
 
         # ── Visual Debug Overlay for RViz ────────────────────────────────────
         debug_vis = frame.copy()
@@ -514,15 +523,13 @@ class LaneCostmapNode(Node):
         # Highlight detected boundary markings in bright yellow/cyan
         debug_vis[roi_y:, :][closed_mask > 0] = [0, 255, 255]
 
-        # Draw left/right fitted lines
-        if left_fit:
-            p1 = (int(np.clip(-left_fit[1]/left_fit[0], 0, fw-1)), roi_y)
-            p2 = (int(np.clip((roi_h-1-left_fit[1])/left_fit[0], 0, fw-1)), roi_y + roi_h - 1)
-            cv2.line(debug_vis, p1, p2, (255, 0, 0), 3)
-        if right_fit:
-            p1 = (int(np.clip(-right_fit[1]/right_fit[0], 0, fw-1)), roi_y)
-            p2 = (int(np.clip((roi_h-1-right_fit[1])/right_fit[0], 0, fw-1)), roi_y + roi_h - 1)
-            cv2.line(debug_vis, p1, p2, (0, 0, 255), 3)
+        # Draw left/right boundary curves
+        l_pts = [(int(np.clip(left_profile[y], 0, fw - 1)), y + roi_y) for y in range(0, roi_h, 6)]
+        if len(l_pts) >= 2:
+            cv2.polylines(debug_vis, [np.array(l_pts, dtype=np.int32)], False, (255, 0, 0), 2)
+        r_pts = [(int(np.clip(right_profile[y], 0, fw - 1)), y + roi_y) for y in range(0, roi_h, 6)]
+        if len(r_pts) >= 2:
+            cv2.polylines(debug_vis, [np.array(r_pts, dtype=np.int32)], False, (0, 0, 255), 2)
 
         cv2.putText(debug_vis, f'Neural LaneCostmap | Backend: {self._nn_backend}',
                     (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)

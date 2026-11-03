@@ -1,14 +1,21 @@
 from launch import LaunchDescription
-from launch.actions import IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch_ros.substitutions import FindPackageShare
-from launch.substitutions import PathJoinSubstitution
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from ament_index_python.packages import get_package_share_directory
 import os
 
 def generate_launch_description():
     pkg_desc = get_package_share_directory('description')
     xacro_file = os.path.join(pkg_desc, 'urdf', 'robot_real.urdf.xacro')
+
+    swap_motors_arg = DeclareLaunchArgument(
+        'swap_motors',
+        default_value='false',
+        description='Swap left and right motor channels if physically wired inverted'
+    )
+    swap_motors = LaunchConfiguration('swap_motors')
     
     hardware = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
@@ -17,7 +24,8 @@ def generate_launch_description():
                 'launch',
                 'hardware.launch.py'
             ])
-        )
+        ),
+        launch_arguments={'swap_motors': swap_motors}.items()
     )
 
     base = IncludeLaunchDescription(
@@ -36,6 +44,7 @@ def generate_launch_description():
     )
 
     return LaunchDescription([
+        swap_motors_arg,
         hardware,
         base
     ])

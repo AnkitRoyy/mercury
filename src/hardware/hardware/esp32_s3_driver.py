@@ -52,18 +52,22 @@ class ESP32S3RpmNode(Node):
         self.declare_parameter('wheel_radius', 0.16)
         self.declare_parameter('wheel_separation', 0.54)
         self.declare_parameter('max_wheel_rpm', 240.0)
+        self.declare_parameter('max_angular_vel', 0.4)
         self.declare_parameter('serial_port', '/dev/ttyACM0')
         self.declare_parameter('serial_baud', 115200)
         self.declare_parameter('enable_serial', True)
         self.declare_parameter('enable_debug', True)
+        self.declare_parameter('swap_motors', False)
 
         self.wheel_radius = self.get_parameter('wheel_radius').value
         self.wheel_separation = self.get_parameter('wheel_separation').value
         self.max_wheel_rpm = self.get_parameter('max_wheel_rpm').value
+        self.max_angular_vel = float(self.get_parameter('max_angular_vel').value)
         self.serial_port = self.get_parameter('serial_port').value
         self.serial_baud = self.get_parameter('serial_baud').value
         self.enable_serial = self.get_parameter('enable_serial').value
         self.enable_debug = self.get_parameter('enable_debug').value
+        self.swap_motors = self.get_parameter('swap_motors').value
 
         # Pre-calculate circumference
         self.circumference = 2.0 * math.pi * self.wheel_radius
@@ -205,7 +209,7 @@ class ESP32S3RpmNode(Node):
     def cmd_vel_cb(self, msg: Twist):
         """Convert cmd_vel to wheel RPM and send to ESP32-S3."""
         linear_vel = msg.linear.x
-        angular_vel = msg.angular.z
+        angular_vel = max(-self.max_angular_vel, min(self.max_angular_vel, msg.angular.z))
 
         half_separation = self.wheel_separation / 2.0
         v_left = linear_vel - (angular_vel * half_separation)
@@ -213,6 +217,9 @@ class ESP32S3RpmNode(Node):
 
         rpm_left = (v_left / self.circumference) * 60.0
         rpm_right = (v_right / self.circumference) * 60.0
+
+        if self.swap_motors:
+            rpm_left, rpm_right = rpm_right, rpm_left
 
         rpm_left = max(-self.max_wheel_rpm, min(self.max_wheel_rpm, rpm_left))
         rpm_right = max(-self.max_wheel_rpm, min(self.max_wheel_rpm, rpm_right))
