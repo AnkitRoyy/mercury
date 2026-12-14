@@ -71,7 +71,7 @@ def generate_launch_description():
     return LaunchDescription([
         ekf,
         slam,
-        lifecycle_manager,
+        # lifecycle_manager,
         navsat_transform,
         gps_relay,
     ])
