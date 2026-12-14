@@ -2,152 +2,196 @@
 """
 test_perception.py
 ------------------
-Interactive tool to test the Neural Semantic Perception on any camera image.
-Outputs a 3-panel visual report:
-  Panel 1: Input Camera Frame
-  Panel 2: Neural Segmentation Classes (Road, Markings, Curbs, Background)
-  Panel 3: Final Driving Corridor & Safe Centerline
+3-panel neural perception report for BOTH images and videos (plus webcam),
+reusing `perception.lane_tracker_core.NeuralLaneTracker` and `test_carrot_window.py`.
+
+Panels:
+  1. Input Camera Frame (with low-light boost indicator)
+  2. Neural Segmentation Classes (Road, Markings, Curbs, Background)
+  3. Curved Driving Corridor & Carrot Target
 
 Usage:
-  python3 src/perception/test_perception.py --image path/to/image.jpg
+  python3 src/perception/test_perception.py --image path/to/image.jpg [--output report.jpg]
+  python3 src/perception/test_perception.py --image path/to/video.mp4 --output out.mp4 --headless
 """
 
-import sys, os, argparse, time
+import argparse
+import os
+import sys
+
 import cv2
 import numpy as np
 
-def run_test(image_path, output_path=None):
-    if not os.path.exists(image_path):
-        print(f"Error: Image '{image_path}' does not exist.")
-        return
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from perception.lane_tracker_core import (
+    NeuralLaneTracker,
+    TrackerConfig,
+    load_segmentation_engine,
+    open_video_writer,
+)
+from test_carrot_window import (
+    IMAGE_EXTS,
+    attach_trackbars,
+    render_carrot_frame,
+    resolve_model_path,
+    sync_trackbars,
+)
 
-    frame = cv2.imread(image_path)
-    if frame is None:
-        print(f"Error: Could not read image '{image_path}'.")
-        return
 
-    fh, fw = frame.shape[:2]
-    print(f"[1/4] Loaded image '{image_path}' ({fw}x{fh})")
-
-    # ── 1. Load Neural Model ─────────────────────────────────────────────────
-    model_path = os.path.join(os.path.dirname(__file__), 'models', 'road_segmentation.onnx')
-    if not os.path.exists(model_path):
-        model_path = '/home/ario/leap/documents/ugv/mercury/src/perception/models/road_segmentation.onnx'
-
-    print(f"[2/4] Loading OpenVINO engine: {model_path}")
-    try:
-        import openvino as ov
-        core = ov.Core()
-        model = core.read_model(model_path)
-        compiled = core.compile_model(model, 'CPU')
-        out_layer = compiled.output(0)
-        backend = "OpenVINO-CPU"
-    except Exception as e:
-        print(f"OpenVINO fallback to ONNX Runtime: {e}")
-        import onnxruntime as ort
-        session = ort.InferenceSession(model_path, providers=['CPUExecutionProvider'])
-        input_name = session.get_inputs()[0].name
-        backend = "ONNXRuntime-CPU"
-
-    # ── 2. Run Inference ─────────────────────────────────────────────────────
-    print(f"[3/4] Running inference using {backend}...")
-    inp = cv2.resize(frame, (896, 512)).astype(np.float32)
-
-    t0 = time.time()
-    if backend.startswith("OpenVINO"):
-        res = compiled([inp[np.newaxis, ...]])[out_layer][0]
-    else:
-        res = session.run(None, {input_name: inp[np.newaxis, ...]})[0][0]
-
-    pred = np.argmax(res, axis=-1).astype(np.uint8)
-    pred_orig = cv2.resize(pred, (fw, fh), interpolation=cv2.INTER_NEAREST)
-    dt = (time.time() - t0) * 1000.0
-
-    # Classes: 0=Background, 1=Road, 2=Curb, 3=Mark
-    is_road = (pred_orig == 1)
-    is_curb = (pred_orig == 2)
-    is_mark = (pred_orig == 3)
-    is_bg   = (pred_orig == 0)
-
-    road_count = np.count_nonzero(is_road)
-    mark_count = np.count_nonzero(is_mark)
-    print(f"      Inference latency: {dt:.1f} ms ({1000.0/dt:.1f} FPS)")
-    print(f"      Road pixels: {road_count:,} | Mark pixels: {mark_count:,}")
-
-    # ── 3. Panel 2: Class Segmentation Map ───────────────────────────────────
+def _render_3panel(frame: np.ndarray, res: dict, panel_w=480, panel_h=360) -> np.ndarray:
+    pred_orig = res['pred']
     class_map = np.zeros_like(frame)
-    class_map[is_bg]   = [40, 40, 40]       # Dark gray for background/off-road
-    class_map[is_road] = [0, 180, 0]        # Green for drivable road surface
-    class_map[is_curb] = [0, 0, 255]        # Red for curbs/borders
-    class_map[is_mark] = [0, 255, 255]      # Yellow for lane stripes/markings
+    class_map[pred_orig == 0] = [40, 40, 40]
+    class_map[pred_orig == 1] = [0, 180, 0]
+    class_map[pred_orig == 2] = [0, 0, 255]
+    class_map[res['is_mark']] = [0, 255, 255]
 
-    # ── 4. Panel 3: Driving Corridor & Centerline Overlay ────────────────────
-    vis = frame.copy()
-    green_overlay = np.zeros_like(frame)
-    green_overlay[is_road] = [0, 220, 0]
-    vis = cv2.addWeighted(vis, 0.75, green_overlay, 0.35, 0)
-    vis[is_mark] = [0, 255, 255]
-    vis[is_curb] = [0, 0, 255]
-
-    # Compute road centerline through sliding windows on the drivable mask
-    roi_top = 0.35
-    roi_y = int(fh * roi_top)
-    xs, ys = [], []
-    win_h = 20
-    y = fh - 1
-    while y > roi_y:
-        y0 = max(roi_y, y - win_h)
-        # Look for road corridor columns
-        row_slice = is_road[y0:y, :]
-        cols = np.where(np.any(row_slice, axis=0))[0]
-        if len(cols) >= 10:
-            center_x = int((cols[0] + cols[-1]) / 2)
-            xs.append(center_x)
-            ys.append((y0 + y) // 2)
-        y -= win_h
-
-    # Fit centerline curve if sufficient points
-    if len(xs) >= 3:
-        poly = np.polyfit(ys, xs, 2)
-        eval_ys = np.linspace(roi_y, fh - 1, 30).astype(int)
-        eval_xs = np.clip(np.polyval(poly, eval_ys), 0, fw - 1).astype(int)
-        for i in range(len(eval_ys) - 1):
-            pt1 = (eval_xs[i], eval_ys[i])
-            pt2 = (eval_xs[i+1], eval_ys[i+1])
-            cv2.line(vis, pt1, pt2, (255, 255, 0), 4) # Cyan centerline
-
-        # Mark lookahead carrot target (e.g. at 60% depth)
-        carrot_idx = int(len(eval_ys) * 0.5)
-        carrot_pt = (eval_xs[carrot_idx], eval_ys[carrot_idx])
-        cv2.circle(vis, carrot_pt, 12, (0, 0, 255), -1)
-        cv2.circle(vis, carrot_pt, 16, (255, 255, 255), 3)
-        cv2.putText(vis, "Carrot Goal", (carrot_pt[0] + 20, carrot_pt[1] + 5),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-
-    # ── 5. Assemble 3-Panel Comparison Canvas ────────────────────────────────
-    panel_w = 480
-    panel_h = 360
-    p1 = cv2.resize(frame, (panel_w, panel_h))
+    vis = render_carrot_frame(res, draw_hud=False)
+    p1 = cv2.resize(res['enhanced'], (panel_w, panel_h))
     p2 = cv2.resize(class_map, (panel_w, panel_h))
     p3 = cv2.resize(vis, (panel_w, panel_h))
 
-    # Add Titles
-    cv2.putText(p1, "1. Input Camera Frame", (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-    cv2.putText(p2, "2. Neural Classes (Road / Mark / Curb)", (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-    cv2.putText(p3, f"3. Driving Corridor ({dt:.0f}ms)", (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+    cv2.putText(p1, f"1. Input (Luma={res['luma']:.0f}, +{res['boost']:.2f})",
+                (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (255, 255, 255), 2)
+    cv2.putText(p2, "2. Neural Classes (Road / Mark / Curb)",
+                (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (255, 255, 255), 2)
+    col3 = (0, 255, 0) if res['mode'] != 'NO_ROAD' else (0, 0, 255)
+    cv2.putText(p3, f"3. {res['mode']} ({res['latency_ms']:.0f}ms, c={res['curvature']:.2f})",
+                (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.56, col3, 2)
 
-    canvas = np.hstack([p1, p2, p3])
+    return np.hstack([p1, p2, p3])
 
-    if output_path is None:
-        output_path = os.path.join(os.path.dirname(image_path), 'perception_test_report.jpg')
 
-    cv2.imwrite(output_path, canvas)
-    print(f"[4/4] Output saved to: {output_path}")
+def run_test(image_path: str, output_path=None, headless=False, loop=False, tune=False):
+    is_camera = str(image_path).isdigit()
+    ext = os.path.splitext(str(image_path))[1].lower()
+    is_image = (not is_camera) and (ext in IMAGE_EXTS)
+
+    if not is_camera and not os.path.exists(image_path):
+        print(f"Error: Input '{image_path}' does not exist.")
+        return None
+
+    model_path = resolve_model_path()
+    print(f"[1/3] Loading neural engine: {model_path}")
+    compiled, out_layer, backend = load_segmentation_engine(model_path)
+    print(f"      Backend: {backend}")
+
+    cfg = TrackerConfig()
+    win_name = "Mercury Perception - 3-Panel Report"
+
+    if is_image:
+        frame = cv2.imread(image_path)
+        if frame is None:
+            print(f"Error: Could not read image '{image_path}'.")
+            return None
+        if frame.shape[1] < 640 or frame.shape[0] < 480:
+            s = max(640.0 / frame.shape[1], 480.0 / frame.shape[0])
+            frame = cv2.resize(frame, (int(round(frame.shape[1] * s)), int(round(frame.shape[0] * s))))
+
+        tracker = NeuralLaneTracker(compiled, out_layer, cfg, is_video=False)
+        info = tracker.process_frame(frame)
+        canvas = _render_3panel(frame, info)
+
+        road_px = int(np.count_nonzero(info['pred'] == 1))
+        mark_px = int(np.count_nonzero(info['is_mark']))
+        print(f"[2/3] {os.path.basename(image_path)}: mode={info['mode']} lat={info['latency_ms']:.1f}ms "
+              f"road={road_px:,} mark={mark_px:,} curve={info['curvature']:.2f} err={info['error_px']:+d}px")
+
+        if output_path is None:
+            output_path = os.path.join(os.path.dirname(image_path), 'perception_test_report.jpg')
+        cv2.imwrite(output_path, canvas)
+        print(f"[3/3] Output saved to: {output_path}")
+
+        if not headless:
+            cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
+            ctrl_win = attach_trackbars(cfg) if tune else None
+            while True:
+                if ctrl_win:
+                    sync_trackbars(ctrl_win, cfg)
+                    canvas = _render_3panel(frame, tracker.process_frame(frame))
+                cv2.imshow(win_name, canvas)
+                key = cv2.waitKey(50 if ctrl_win else 0) & 0xFF
+                if key in (ord('q'), 27) or not ctrl_win:
+                    break
+            cv2.destroyAllWindows()
+        return output_path
+
+    src = int(image_path) if is_camera else image_path
+    cap = cv2.VideoCapture(src)
+    if not cap.isOpened():
+        print(f"Error: Could not open video/camera '{image_path}'.")
+        return None
+
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    if not fps or fps <= 1.0 or fps > 120.0:
+        fps = 25.0
+
+    panel_w, panel_h = 480, 360
+    writer = None
+    out_size = (panel_w * 3, panel_h)
+    if output_path:
+        writer, used_codec, out_size = open_video_writer(output_path, fps, out_size)
+        print(f"      Recording 3-panel MP4 using codec '{used_codec}' ({out_size[0]}x{out_size[1]} @ {fps:.2f} fps)")
+
+    tracker = NeuralLaneTracker(compiled, out_layer, cfg, is_video=True)
+    ctrl_win = None
+    if not headless:
+        cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
+        if tune:
+            ctrl_win = attach_trackbars(cfg)
+
+    paused = False
+    frame_idx = 0
+    last_canvas = None
+
+    try:
+        while True:
+            if not paused:
+                ret, frame = cap.read()
+                if not ret:
+                    if loop and not is_camera and not headless:
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        continue
+                    break
+                if ctrl_win:
+                    sync_trackbars(ctrl_win, cfg)
+                info = tracker.process_frame(frame)
+                last_canvas = _render_3panel(frame, info, panel_w, panel_h)
+                frame_idx += 1
+                if writer is not None:
+                    frame_out = last_canvas if last_canvas.shape[1] == out_size[0] and last_canvas.shape[0] == out_size[1] else cv2.resize(last_canvas, out_size)
+                    writer.write(frame_out)
+                if frame_idx % 30 == 0:
+                    print(f"[frame {frame_idx}] mode={info['mode']} lat={info['latency_ms']:.1f}ms "
+                          f"curve={info['curvature']:.2f} err={info['error_px']:+d}px")
+            elif ctrl_win and last_canvas is not None:
+                sync_trackbars(ctrl_win, cfg)
+
+            if not headless and last_canvas is not None:
+                cv2.imshow(win_name, last_canvas)
+                key = cv2.waitKey(1 if not paused else 30) & 0xFF
+                if key in (ord('q'), 27):
+                    break
+                elif key == ord(' '):
+                    paused = not paused
+    finally:
+        cap.release()
+        if writer is not None:
+            writer.release()
+            print(f"[3/3] Output video saved to: {output_path}")
+        if not headless:
+            cv2.destroyAllWindows()
     return output_path
 
+
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description="Test Neural Perception on an Image")
-    parser.add_argument('--image', type=str, required=True, help="Path to input image file")
-    parser.add_argument('--output', type=str, default=None, help="Path to save output report")
+    parser = argparse.ArgumentParser(description="Test Neural Perception (3-Panel Image / Video)")
+    parser.add_argument('--image', '--input', '-i', dest='image', required=True,
+                        help="Path to input image, video, or camera index")
+    parser.add_argument('--output', '--save', '-o', dest='output', default=None,
+                        help="Path to save output image or .mp4 video")
+    parser.add_argument('--headless', action='store_true', help="Run without opening GUI window")
+    parser.add_argument('--loop', action='store_true', help="Loop video playback in GUI mode")
+    parser.add_argument('--tune', action='store_true', help="Open interactive parameter trackbars")
     args = parser.parse_args()
-    run_test(args.image, args.output)
+    run_test(args.image, args.output, args.headless, args.loop, args.tune)

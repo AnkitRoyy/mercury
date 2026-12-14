@@ -1,17 +1,18 @@
 """
-lane_detection.py (v6 — Neural Semantic Lane Centering)
--------------------------------------------------------
+lane_detection.py (v7 — Curved Ego-Lane & Low-Light Semantic Centering)
+-------------------------------------------------------------------------
 Calculates /lane_center_error, /lane_visible, and /lane/both_visible
-using Neural Semantic Road Segmentation.
+using `perception.lane_tracker_core.NeuralLaneTracker` (consuming shared
+`/perception/semantic_mask` from `lane_costmap_node`, or running standalone
+OpenVINO/ONNX Runtime inference if unavailable).
 
-ERROR SIGN CONVENTION  (error = img_cx − lane_cx)
-  error > 0  →  lane centre is LEFT of camera centre
-                robot drifted RIGHT → steer LEFT (angular.z > 0)
-  error < 0  →  lane centre is RIGHT of camera centre
-                robot drifted LEFT → steer RIGHT (angular.z < 0)
+ERROR SIGN CONVENTION  (error = img_cx - lane_cx)
+  error > 0  -> lane centre is LEFT of camera centre
+                robot drifted RIGHT -> steer LEFT (angular.z > 0)
+  error < 0  -> lane centre is RIGHT of camera centre
+                robot drifted LEFT -> steer RIGHT (angular.z < 0)
 """
 
-import math, os
 import cv2
 import numpy as np
 
@@ -21,7 +22,13 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from sensor_msgs.msg import Image
 from std_msgs.msg import Float32, Bool
 from cv_bridge import CvBridge
-from ament_index_python.packages import get_package_share_directory
+
+from perception.lane_tracker_core import (
+    NeuralLaneTracker,
+    TrackerConfig,
+    load_segmentation_engine,
+    resolve_model_path,
+)
 
 
 class LaneDetectionNode(Node):
@@ -56,23 +63,22 @@ class LaneDetectionNode(Node):
         self.declare_parameter('cal_max_sep_px',       560.0)
 
         def pv(name): return self.get_parameter(name).value
-        self.show_debug      = pv('show_debug')
-        self.show_window     = pv('show_window')
+        self.show_debug      = bool(pv('show_debug'))
+        self.show_window     = bool(pv('show_window'))
         self.ema_alpha       = float(pv('ema_alpha'))
         self.roi_top         = float(pv('roi_top_frac'))
         image_topic          = str(pv('image_topic'))
 
         # ── State ───────────────────────────────────────────────────────────
-        self.bridge          = CvBridge()
-        self._ema_error      = 0.0
-        self._prev_visible   = False
-        self._last_road_mask = None
-        self._last_mask_time = 0.0
+        self.bridge              = CvBridge()
+        self._ema_error          = 0.0
+        self._prev_visible       = False
+        self._last_road_mask     = None
+        self._last_mask_time     = 0.0
+        self._last_semantic_mask = None
+        self._last_sem_time      = 0.0
 
-        # ── Neural Model Initialization (Standalone Fallback) ───────────────
-        self._compiled_model = None
-        self._ov_output = None
-        self._init_neural_model()
+        self._tracker = self._init_tracker()
 
         # ── ROS I/O ─────────────────────────────────────────────────────────
         sensor_qos = QoSProfile(
@@ -81,6 +87,8 @@ class LaneDetectionNode(Node):
 
         self.image_sub     = self.create_subscription(
             Image, image_topic, self.image_callback, sensor_qos)
+        self.sem_mask_sub  = self.create_subscription(
+            Image, '/perception/semantic_mask', self.semantic_mask_callback, sensor_qos)
         self.road_mask_sub = self.create_subscription(
             Image, '/perception/road_mask', self.road_mask_callback, sensor_qos)
 
@@ -89,38 +97,31 @@ class LaneDetectionNode(Node):
         self.both_pub    = self.create_publisher(Bool,    '/lane/both_visible', 10)
         self.debug_pub   = self.create_publisher(Image,   '/lane_debug/image',  sensor_qos)
 
-        self.get_logger().info('LaneDetectionNode v6 [Neural] initialized.')
+        self.get_logger().info('LaneDetectionNode v7 [Curved + LowLight] initialized.')
 
-    def _init_neural_model(self):
-        """Loads OpenVINO model for standalone inference."""
-        model_paths = []
+    def _init_tracker(self) -> NeuralLaneTracker:
+        cfg = TrackerConfig(roi_top_frac=self.roi_top, ema_alpha=self.ema_alpha)
+        model_path = resolve_model_path()
+        if not model_path:
+            return NeuralLaneTracker(cfg=cfg, is_video=True)
         try:
-            pkg_share = get_package_share_directory('perception')
-            model_paths.append(os.path.join(pkg_share, 'models', 'road_segmentation.onnx'))
+            compiled, out_layer, backend = load_segmentation_engine(model_path)
+            self.get_logger().info(f'LaneDetection standalone engine: {backend}')
+            return NeuralLaneTracker(compiled, out_layer, cfg=cfg, is_video=True)
+        except Exception as e:
+            self.get_logger().warn(f'LaneDetection neural engine init: {e}')
+            return NeuralLaneTracker(cfg=cfg, is_video=True)
+
+    def semantic_mask_callback(self, msg: Image):
+        """Receives shared 4-class semantic mask from lane_costmap_node."""
+        try:
+            self._last_semantic_mask = self.bridge.imgmsg_to_cv2(msg, 'mono8')
+            self._last_sem_time = self.get_clock().now().nanoseconds / 1e9
         except Exception:
             pass
-        model_paths.append('/home/ario/leap/documents/ugv/mercury/src/perception/models/road_segmentation.onnx')
-
-        chosen_path = None
-        for p in model_paths:
-            if os.path.exists(p):
-                chosen_path = p
-                break
-
-        if not chosen_path:
-            return
-
-        try:
-            import openvino as ov
-            core = ov.Core()
-            model = core.read_model(chosen_path)
-            self._compiled_model = core.compile_model(model, 'CPU')
-            self._ov_output = self._compiled_model.output(0)
-        except Exception as e:
-            self.get_logger().warn(f'LaneDetection OpenVINO init: {e}')
 
     def road_mask_callback(self, msg: Image):
-        """Receives shared neural road mask from lane_costmap_node (zero compute overhead)."""
+        """Receives shared binary road mask from lane_costmap_node (fallback)."""
         try:
             self._last_road_mask = self.bridge.imgmsg_to_cv2(msg, 'mono8')
             self._last_mask_time = self.get_clock().now().nanoseconds / 1e9
@@ -136,86 +137,57 @@ class LaneDetectionNode(Node):
 
         fh, fw = frame.shape[:2]
         img_cx = fw / 2.0
-        roi_y = int(fh * self.roi_top)
-
         now_sec = self.get_clock().now().nanoseconds / 1e9
-        road_mask = None
 
-        # 1. Use shared neural mask from lane_costmap_node if fresh (< 0.5s)
-        if self._last_road_mask is not None and (now_sec - self._last_mask_time) < 0.5:
-            road_mask = self._last_road_mask
-        elif self._compiled_model is not None:
-            # 2. Standalone inference
-            inp = cv2.resize(frame, (896, 512)).astype(np.float32)
-            res = self._compiled_model([inp[np.newaxis, ...]])[self._ov_output][0]
-            pred = np.argmax(res, axis=-1).astype(np.uint8)
-            pred_orig = cv2.resize(pred, (fw, fh), interpolation=cv2.INTER_NEAREST)
-            road_mask = ((pred_orig == 1) | (pred_orig == 3)).astype(np.uint8) * 255
+        pred_classes = None
+        road_mask_only = None
+        if self._last_semantic_mask is not None and (now_sec - self._last_sem_time) < 0.5:
+            pred_classes = self._last_semantic_mask
+        elif self._tracker.compiled is None and self._last_road_mask is not None and (now_sec - self._last_mask_time) < 0.5:
+            road_mask_only = self._last_road_mask
 
-        if road_mask is None:
-            return
+        res = self._tracker.process_frame(frame, pred_classes=pred_classes, road_mask_only=road_mask_only)
 
-        # 3. Extract lane centerline in the lower ROI closest to the robot
-        roi_mask = road_mask[roi_y:, :]
-        roi_h = roi_mask.shape[0]
-
-        # Scan bottom 30% of ROI for the closest road center
-        scan_y0 = int(roi_h * 0.70)
-        scan_y1 = roi_h - 1
-        road_slice = roi_mask[scan_y0:scan_y1, :]
-
-        cols = np.where(np.any(road_slice > 128, axis=0))[0]
-        lane_visible = len(cols) >= 30
-        both_visible = False
-        raw_error = 0.0
+        lane_visible = (res['mode'] != 'NO_ROAD' and res['carrot_px'] is not None)
+        both_visible = bool(res['both_visible'])
 
         if lane_visible:
-            left_col = cols[0]
-            right_col = cols[-1]
-            lane_cx = (left_col + right_col) / 2.0
-            raw_error = float(img_cx - lane_cx)
-
-            # Check if both boundaries are well-separated
-            sep = right_col - left_col
-            both_visible = sep > 150
-
+            raw_error = float(res['error_px'])
             if not self._prev_visible:
                 self._ema_error = raw_error
             else:
                 self._ema_error = self.ema_alpha * raw_error + (1.0 - self.ema_alpha) * self._ema_error
-
             self._prev_visible = True
         else:
             self._prev_visible = False
 
-        # 4. Publish ROS topics
-        err_msg = Float32(data=float(self._ema_error))
-        vis_msg = Bool(data=bool(lane_visible))
-        both_msg = Bool(data=bool(both_visible))
+        self.error_pub.publish(Float32(data=float(self._ema_error)))
+        self.visible_pub.publish(Bool(data=bool(lane_visible)))
+        self.both_pub.publish(Bool(data=bool(both_visible)))
 
-        self.error_pub.publish(err_msg)
-        self.visible_pub.publish(vis_msg)
-        self.both_pub.publish(both_msg)
-
-        # 5. Visual debug overlay
         if self.show_debug:
-            dbg = frame.copy()
-            # Green overlay for drivable corridor
-            green = np.zeros_like(frame)
-            green[road_mask > 0] = [0, 200, 0]
-            dbg = cv2.addWeighted(dbg, 0.75, green, 0.35, 0)
+            dbg = res['enhanced'].copy()
+            roi_y = res['roi_y']
+            if lane_visible:
+                green = np.zeros_like(dbg)
+                green[res['corridor_mask'] > 0] = [0, 200, 0]
+                dbg = cv2.addWeighted(dbg, 0.75, green, 0.35, 0)
+                if len(res['pts_l']) >= 2:
+                    cv2.polylines(dbg, [np.array(res['pts_l'], dtype=np.int32)], False, (255, 255, 0), 2)
+                if len(res['pts_r']) >= 2:
+                    cv2.polylines(dbg, [np.array(res['pts_r'], dtype=np.int32)], False, (255, 255, 0), 2)
+                if len(res['pts_mid']) >= 2:
+                    cv2.polylines(dbg, [np.array(res['pts_mid'], dtype=np.int32)], False, (0, 255, 255), 3)
 
-            # Centerline & Heading lines
-            cv2.line(dbg, (int(img_cx), roi_y), (int(img_cx), fh - 1), (0, 255, 0), 2) # Robot center
-
+            cv2.line(dbg, (int(img_cx), roi_y), (int(img_cx), fh - 1), (0, 255, 0), 2)
             if lane_visible:
                 target_cx = int(img_cx - self._ema_error)
-                cv2.line(dbg, (target_cx, roi_y), (target_cx, fh - 1), (0, 0, 255), 3) # Target center
-                cv2.putText(dbg, f"ERR: {self._ema_error:+.1f}px", (20, 40),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 0), 2)
+                cv2.line(dbg, (target_cx, roi_y), (target_cx, fh - 1), (0, 0, 255), 3)
+                cv2.putText(dbg, f"{res['mode']} ERR: {self._ema_error:+.1f}px", (20, 40),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 0), 2)
             else:
                 cv2.putText(dbg, "NO LANE DETECTED", (20, 40),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.85, (0, 0, 255), 2)
 
             if self.show_window:
                 try:
