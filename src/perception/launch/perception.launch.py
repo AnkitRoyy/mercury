@@ -1,5 +1,6 @@
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
+from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
@@ -9,9 +10,15 @@ def generate_launch_description():
     use_sim_time_arg = DeclareLaunchArgument(
         'use_sim_time', default_value='true'
     )
+    enable_lane_detection_arg = DeclareLaunchArgument(
+        'enable_lane_detection', default_value='false',
+        description='Optional legacy /lane_center_error node (disabled by default to save CPU)'
+    )
     use_sim_time = LaunchConfiguration('use_sim_time')
+    enable_lane_detection = LaunchConfiguration('enable_lane_detection')
 
     lane_detection_node = Node(
+        condition=IfCondition(enable_lane_detection),
         package='perception',
         executable='lane_detection',
         name='lane_detection_node',
@@ -94,7 +101,7 @@ def generate_launch_description():
 
             # Performance
             'publish_rate':     5.0,
-            'process_every_n':  3,
+            'process_every_n':  2,
 
             'blob_max_circularity' : 0.35,  
         }]
@@ -140,6 +147,7 @@ def generate_launch_description():
 
     return LaunchDescription([
         use_sim_time_arg,
+        enable_lane_detection_arg,
         lane_detection_node,
         lane_costmap,
         pothole_costmap, 
