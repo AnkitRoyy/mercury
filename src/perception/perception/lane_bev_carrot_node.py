@@ -30,8 +30,16 @@ from cv_bridge import CvBridge
 from sensor_msgs.msg import Image, LaserScan
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Odometry, OccupancyGrid
-from ament_index_python.packages import get_package_share_directory
 import tf_transformations
+
+from perception.lane_tracker_core import (
+    NeuralLaneTracker,
+    TrackerConfig,
+    build_roi_profiles,
+    compute_pinhole_intrinsics,
+    load_segmentation_engine,
+    resolve_model_path,
+)
 
 # Transformation matrix from camera optical frame (X right, Y down, Z forward)
 # to camera link / body frame (X forward, Y left, Z up)
@@ -108,10 +116,10 @@ class LaneBevCarrotNode(Node):
         self._straight_dist       = float(p('straight_ahead_dist_m'))
 
         # Optics
-        self._fx = (self._img_w / 2.0) / math.tan(hfov / 2.0)
-        self._fy = self._fx
-        self._cx = self._img_w / 2.0
-        self._cy = self._img_h / 2.0
+        self._hfov = hfov
+        self._fx, self._fy, self._cx, self._cy = compute_pinhole_intrinsics(
+            self._img_w, self._img_h, self._hfov
+        )
 
         # State
         self._final_goal          = None
@@ -121,6 +129,13 @@ class LaneBevCarrotNode(Node):
         self._last_img            = None
         self._last_road_mask      = None
         self._last_mask_stamp     = 0.0
+        self._last_semantic_mask  = None
+        self._last_sem_stamp      = 0.0
+        self._last_enhanced_frame = None
+        self._last_is_mark        = None
+        self._last_curvature      = 0.0
+        self._last_luma           = 0.0
+        self._last_boost          = 0.0
         self._last_centerline_pts = None
         self._last_drivable_corridor = None
         self._streak              = 0
@@ -136,12 +151,8 @@ class LaneBevCarrotNode(Node):
         self._pothole_info        = None
         self._scan_pts_map        = None
 
-        # Standalone Neural Segmentation Backend
-        self._compiled_model      = None
-        self._ov_output           = None
-        self._ort_session         = None
-        self._ort_input_name      = None
-        self._init_neural_model()
+        # Shared NeuralLaneTracker (consumes /perception/semantic_mask or runs standalone)
+        self._tracker             = self._init_tracker()
 
         # TF & Bridge
         self._tf_buf              = tf2_ros.Buffer()
@@ -161,8 +172,9 @@ class LaneBevCarrotNode(Node):
         self.create_subscription(PoseStamped,   '/final_goal',                  self._goal_cb,      10)
         self.create_subscription(PoseStamped,   '/goal_pose',                   self._goal_pose_cb, 10)
         self.create_subscription(Odometry,      '/diff_drive_controller/odom',  self._odom_cb,      10)
-        self.create_subscription(Image,         '/camera/image_raw',            self._img_cb,       sq)
-        self.create_subscription(Image,         '/perception/road_mask',        self._road_mask_cb, sq)
+        self.create_subscription(Image,         '/camera/image_raw',            self._img_cb,           sq)
+        self.create_subscription(Image,         '/perception/semantic_mask',    self._semantic_mask_cb, sq)
+        self.create_subscription(Image,         '/perception/road_mask',        self._road_mask_cb,     sq)
         self.create_subscription(OccupancyGrid, '/perception/road_costmap',     self._road_cb,      lq)
         self.create_subscription(LaserScan,     '/scan',                        self._scan_cb,      sq)
         self.create_subscription(OccupancyGrid, '/perception/pothole_costmap',  self._pothole_cb,   lq)
@@ -180,46 +192,21 @@ class LaneBevCarrotNode(Node):
             f'LaneBevCarrotNode v6 [Strict Lane Midpoint] initialized | '
             f'carrot_dist={self._carrot_dist}m | publish_without_goal={self._publish_without_goal}')
 
-    def _init_neural_model(self):
-        """Initializes OpenVINO or ONNX Runtime for neural road segmentation."""
-        model_paths = []
+    def _init_tracker(self) -> NeuralLaneTracker:
+        """Initializes NeuralLaneTracker with OpenVINO / ONNX Runtime standalone engine."""
+        cfg = TrackerConfig(roi_top_frac=self._roi_top)
+        model_path = resolve_model_path()
+        if not model_path:
+            self.get_logger().warn('LaneBevCarrotNode: road_segmentation.onnx not found.')
+            return NeuralLaneTracker(cfg=cfg, is_video=True)
+
         try:
-            pkg_share = get_package_share_directory('perception')
-            model_paths.append(os.path.join(pkg_share, 'models', 'road_segmentation.onnx'))
-        except Exception:
-            pass
-        model_paths.append('/home/ario/leap/documents/ugv/mercury/src/perception/models/road_segmentation.onnx')
-
-        chosen_path = None
-        for p in model_paths:
-            if os.path.exists(p):
-                chosen_path = p
-                break
-
-        if not chosen_path:
-            self.get_logger().warn('LaneBevCarrotNode: Model file road_segmentation.onnx not found.')
-            return
-
-        # 1. Try OpenVINO
-        try:
-            import openvino as ov
-            core = ov.Core()
-            model = core.read_model(chosen_path)
-            self._compiled_model = core.compile_model(model, 'CPU')
-            self._ov_output = self._compiled_model.output(0)
-            self.get_logger().info('LaneBevCarrotNode: Loaded OpenVINO CPU segmentation engine.')
-            return
+            compiled, out_layer, backend = load_segmentation_engine(model_path)
+            self.get_logger().info(f'LaneBevCarrotNode: Loaded {backend} segmentation engine.')
+            return NeuralLaneTracker(compiled, out_layer, cfg=cfg, is_video=True)
         except Exception as e:
-            self.get_logger().warn(f'LaneBevCarrotNode OpenVINO init: {e}')
-
-        # 2. Try ONNX Runtime
-        try:
-            import onnxruntime as ort
-            self._ort_session = ort.InferenceSession(chosen_path, providers=['CPUExecutionProvider'])
-            self._ort_input_name = self._ort_session.get_inputs()[0].name
-            self.get_logger().info('LaneBevCarrotNode: Loaded ONNX Runtime CPU segmentation engine.')
-        except Exception as e:
-            self.get_logger().warn(f'LaneBevCarrotNode ONNX Runtime init: {e}')
+            self.get_logger().warn(f'LaneBevCarrotNode neural engine init: {e}')
+            return NeuralLaneTracker(cfg=cfg, is_video=True)
 
     # ── Callbacks ──────────────────────────────────────────────────────────────
 
@@ -233,11 +220,13 @@ class LaneBevCarrotNode(Node):
             f'Received /final_goal at ({msg.pose.position.x:.2f}, {msg.pose.position.y:.2f})')
 
     def _goal_pose_cb(self, msg: PoseStamped):
-        # Ignore our own published carrot goals
+        # Ignore our own published carrot goals (with tolerance for slight TF/rounding shifts)
         if self._last_pub_carrot is not None:
             dist = math.hypot(msg.pose.position.x - self._last_pub_carrot[0],
                               msg.pose.position.y - self._last_pub_carrot[1])
-            if dist < 0.15:
+            now_sec = self.get_clock().now().nanoseconds * 1e-9
+            age = now_sec - getattr(self, '_last_pub_time', 0.0)
+            if dist < 0.30 or (age < 0.5 and dist < 0.50):
                 return
         self.get_logger().info(
             f'Received external goal on /goal_pose at ({msg.pose.position.x:.2f}, {msg.pose.position.y:.2f})')
@@ -252,6 +241,13 @@ class LaneBevCarrotNode(Node):
     def _img_cb(self, msg: Image):
         try:
             self._last_img = self._bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
+        except Exception:
+            pass
+
+    def _semantic_mask_cb(self, msg: Image):
+        try:
+            self._last_semantic_mask = self._bridge.imgmsg_to_cv2(msg, desired_encoding='mono8')
+            self._last_sem_stamp = self.get_clock().now().nanoseconds / 1e9
         except Exception:
             pass
 
@@ -371,167 +367,41 @@ class LaneBevCarrotNode(Node):
 
     def _extract_lane_corridor(self, frame: np.ndarray):
         """
-        Extracts left and right white lane boundaries row-by-row, builds the drivable
-        corridor strictly between the white lanes, and returns the road midpoint centerline.
+        Extracts curved ego-lane boundaries and road midpoint centerline using
+        `NeuralLaneTracker` (reusing shared `/perception/semantic_mask` when fresh).
         """
         fh, fw = frame.shape[:2]
-        roi_y = int(fh * self._roi_top)
-        roi_frame = frame[roi_y:fh, :]
-        roi_h = roi_frame.shape[0]
-        img_cx = fw / 2.0
+        roi_y = max(0, min(fh - 21, int(fh * self._roi_top)))
+        roi_h = max(1, fh - roi_y)
 
         now_sec = self.get_clock().now().nanoseconds / 1e9
-        road_mask = None
         pred_classes = None
+        road_mask_only = None
 
-        # 1. Use shared neural mask from lane_costmap_node if fresh
-        if self._last_road_mask is not None and (now_sec - self._last_mask_stamp) < 0.5:
-            road_mask = self._last_road_mask
-            if road_mask.shape[:2] != (fh, fw):
-                road_mask = cv2.resize(road_mask, (fw, fh), interpolation=cv2.INTER_NEAREST)
-        elif self._compiled_model is not None or self._ort_session is not None:
-            # Standalone neural inference
-            try:
-                inp = cv2.resize(frame, (896, 512)).astype(np.float32)
-                if self._compiled_model is not None:
-                    res = self._compiled_model([inp[np.newaxis, ...]])[self._ov_output][0]
-                    pred = np.argmax(res, axis=-1).astype(np.uint8)
-                else:
-                    res = self._ort_session.run(None, {self._ort_input_name: inp[np.newaxis, ...]})[0][0]
-                    pred = np.argmax(res, axis=-1).astype(np.uint8)
-                pred_classes = cv2.resize(pred, (fw, fh), interpolation=cv2.INTER_NEAREST)
-                road_mask = ((pred_classes == 1) | (pred_classes == 3)).astype(np.uint8) * 255
-                self._last_road_mask = road_mask
-                self._last_mask_stamp = now_sec
-            except Exception as e:
-                self.get_logger().warn(f'Neural inference failed: {e}', throttle_duration_sec=10.0)
+        if self._last_semantic_mask is not None and (now_sec - self._last_sem_stamp) < 0.5:
+            pred_classes = self._last_semantic_mask
+        elif self._tracker.compiled is None and self._last_road_mask is not None and (now_sec - self._last_mask_stamp) < 0.5:
+            road_mask_only = self._last_road_mask
 
-        roi_pred = pred_classes[roi_y:fh, :] if pred_classes is not None else None
+        res = self._tracker.process_frame(
+            frame, pred_classes=pred_classes, road_mask_only=road_mask_only
+        )
+        self._last_enhanced_frame = res['enhanced']
+        self._last_is_mark = res['is_mark']
+        self._last_curvature = res['curvature']
+        self._last_luma = res['luma']
+        self._last_boost = res['boost']
 
-        # 1. Obtain pure neural segmentation masks
-        if pred_classes is not None:
-            is_road = (pred_classes == 1)
-            is_mark = (pred_classes == 3)
-            drivable_clean = ((is_road | is_mark).astype(np.uint8) * 255)
-        elif road_mask is not None:
-            drivable_clean = road_mask
-            is_mark = (road_mask > 200)
-        else:
-            drivable_clean = np.zeros((fh, fw), dtype=np.uint8)
-            is_mark = np.zeros((fh, fw), dtype=bool)
-
-        # 2. Detect Road Presence and Boundaries
-        roi_bot = int(fh * 0.90)
-        total_road_px = int(np.count_nonzero(drivable_clean[roi_y:roi_bot, :]))
-        mean_bright = float(np.mean(frame[roi_y:roi_bot, :]))
-
-        # Minimum presence guard to eliminate false positives on black / covered camera
-        has_basic_vis = (mean_bright >= 14.0 and total_road_px >= 3500)
-        if not has_basic_vis:
+        detection_mode = res['mode']
+        if detection_mode == "NO_ROAD" or res['poly_l'] is None or res['poly_r'] is None:
             drivable_corridor = np.zeros((fh, fw), dtype=np.uint8)
             return None, None, None, drivable_corridor, [], roi_y, roi_h, "NO_ROAD"
 
-        bottom_road_y = roi_y
-        for y in range(roi_bot, roi_y, -1):
-            if np.count_nonzero(drivable_clean[y, :]) > 30:
-                bottom_road_y = y
-                break
-
-        if bottom_road_y <= roi_y + 15:
-            drivable_corridor = np.zeros((fh, fw), dtype=np.uint8)
-            return None, None, None, drivable_corridor, [], roi_y, roi_h, "NO_ROAD"
-
-        # 3. Step 1: Search for white lane markings (Class 3)
-        mid_x = fw // 2
-        lane_ys, lane_left_xs, lane_right_xs = [], [], []
-
-        for y in range(bottom_road_y, roi_y, -4):
-            cols_m = np.where(is_mark[y, :])[0]
-            if len(cols_m) >= 2:
-                left_c = cols_m[cols_m < mid_x]
-                right_c = cols_m[cols_m >= mid_x]
-                if len(left_c) > 0 and len(right_c) > 0:
-                    lane_ys.append(y)
-                    lane_left_xs.append(float(np.median(left_c)))
-                    lane_right_xs.append(float(np.median(right_c)))
-
-        has_lanes = (len(lane_ys) >= 6 and (max(lane_ys) - min(lane_ys)) >= 20)
-
-        # 4. Step 2: If white lanes NOT found, search for normal road boundaries (Class 1 or 3)
-        road_ys, road_left_xs, road_right_xs = [], [], []
-        if not has_lanes:
-            for y in range(bottom_road_y, roi_y, -4):
-                cols_r = np.where(drivable_clean[y, :])[0]
-                if len(cols_r) >= 25:
-                    l_edge = cols_r[0]
-                    r_edge = cols_r[-1]
-                    if r_edge - l_edge >= 35:
-                        road_ys.append(y)
-                        road_left_xs.append(float(l_edge))
-                        road_right_xs.append(float(r_edge))
-
-        has_road = (len(road_ys) >= 6 and (max(road_ys) - min(road_ys)) >= 20)
-
-        # 5. Fit boundaries based on detected mode
-        if has_lanes:
-            detection_mode = "LANE_CENTERING"
-            p_left = np.polyfit(lane_ys, lane_left_xs, 1)
-            p_right = np.polyfit(lane_ys, lane_right_xs, 1)
-        elif has_road:
-            detection_mode = "ROAD_CENTERING"
-            p_left = np.polyfit(road_ys, road_left_xs, 1)
-            p_right = np.polyfit(road_ys, road_right_xs, 1)
-        else:
-            drivable_corridor = np.zeros((fh, fw), dtype=np.uint8)
-            return None, None, None, drivable_corridor, [], roi_y, roi_h, "NO_ROAD"
-
-        nom_half_w = fw * 0.25
-        left_profile = np.zeros(roi_h, dtype=np.float32)
-        right_profile = np.zeros(roi_h, dtype=np.float32)
-        mid_profile = np.zeros(roi_h, dtype=np.float32)
-
-        left_poly = []
-        right_poly = []
-
-        for y in range(roi_h):
-            full_y = roi_y + y
-            if full_y <= bottom_road_y:
-                lx = float(np.clip(p_left[0] * full_y + p_left[1], 0, fw - 1))
-                rx = float(np.clip(p_right[0] * full_y + p_right[1], 0, fw - 1))
-                if rx <= lx + 20:
-                    mid = (lx + rx) / 2.0
-                    lx = mid - nom_half_w
-                    rx = mid + nom_half_w
-                mid = (lx + rx) / 2.0
-                left_poly.append((int(round(lx)), full_y))
-                right_poly.append((int(round(rx)), full_y))
-            elif y > 0:
-                lx = left_profile[y - 1]
-                rx = right_profile[y - 1]
-                mid = mid_profile[y - 1]
-            else:
-                lx = img_cx - nom_half_w
-                rx = img_cx + nom_half_w
-                mid = img_cx
-
-            left_profile[y] = lx
-            right_profile[y] = rx
-            mid_profile[y] = mid
-
-        # 6. Drivable Corridor: smooth solid ribbon strictly between left and right boundaries
-        drivable_corridor = np.zeros((fh, fw), dtype=np.uint8)
-        if len(left_poly) >= 2 and len(right_poly) >= 2:
-            poly_pts = np.array(left_poly + right_poly[::-1], dtype=np.int32)
-            cv2.fillPoly(drivable_corridor, [poly_pts], 255)
-            drivable_corridor = cv2.bitwise_and(drivable_corridor, drivable_clean)
-
-        # 7. Extract centerline chain ordered from bottom of road to horizon
-        centerline_pts = []
-        road_y_max_rel = min(roi_h - 1, bottom_road_y - roi_y)
-        for y in range(road_y_max_rel, -1, -3):
-            u_mid = float(mid_profile[y])
-            v_full = float(y + roi_y)
-            centerline_pts.append((u_mid, v_full))
+        left_profile, right_profile, mid_profile = build_roi_profiles(
+            res['poly_l'], res['poly_r'], roi_y, roi_h, fw, res['y_eval_bot']
+        )
+        drivable_corridor = res['corridor_mask']
+        centerline_pts = [(float(x), float(y)) for x, y in reversed(res['pts_mid'])]
 
         return left_profile, right_profile, mid_profile, drivable_corridor, centerline_pts, roi_y, roi_h, detection_mode
 
@@ -576,7 +446,7 @@ class LaneBevCarrotNode(Node):
         if not (self._show_window or self._show_debug):
             return
 
-        vis = frame.copy()
+        vis = (self._last_enhanced_frame if self._last_enhanced_frame is not None else frame).copy()
         fh, fw = vis.shape[:2]
 
         # 1. Overlay Drivable Corridor in Green (Strictly Between White Lanes or Road Boundaries)
@@ -584,6 +454,8 @@ class LaneBevCarrotNode(Node):
             green = np.zeros_like(vis)
             green[drivable_corridor > 0] = (0, 220, 0)
             vis = cv2.addWeighted(vis, 0.70, green, 0.35, 0)
+            if "LANE" in mode and self._last_is_mark is not None and self._last_is_mark.shape[:2] == (fh, fw):
+                vis[self._last_is_mark] = (255, 255, 0)
 
         # 2. Draw Left and Right Boundaries (Cyan)
         if left_profile is not None and right_profile is not None and "NO ROAD" not in mode:
@@ -728,8 +600,8 @@ class LaneBevCarrotNode(Node):
             cv2.putText(vis, "DRIVE ZONE: ROAD SURFACE (NO LANES DETECTED)", (hud_x + 10, hud_y + 70),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 0), 1)
 
-        cv2.putText(vis, f"BOT: ({rx_map:.2f}, {ry_map:.2f}) | STREAK: {self._streak}",
-                    (hud_x + 10, hud_y + 92), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (160, 160, 160), 1)
+        cv2.putText(vis, f"BOT: ({rx_map:.2f}, {ry_map:.2f}) | CURVE: {self._last_curvature:.2f} | LUMA: {self._last_luma:.0f}",
+                    (hud_x + 10, hud_y + 92), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (160, 160, 160), 1)
 
         # 7. Show in Single Window
         if self._show_window:
@@ -793,11 +665,11 @@ class LaneBevCarrotNode(Node):
                                           self._last_pub_carrot[1] - ry_map)
         time_elapsed = now_sec - getattr(self, '_last_pub_time', 0.0)
 
-        # Avoid preempting Nav2 repeatedly:
-        # Only publish new intermediate carrot if:
-        # 1. Robot has closed in on current carrot (< 1.0m) and at least 0.8s elapsed, OR
-        # 2. Carrot target shifted significantly (>= 0.8m) and at least 1.5s elapsed
-        if (dist_robot_to_carrot < 1.0 and time_elapsed >= 0.8) or (dist_moved >= 0.80 and time_elapsed >= 1.5):
+        # Avoid preempting Nav2 repeatedly on straights, while responding faster on sharp bends:
+        on_curve = self._last_curvature > 0.35
+        shift_thresh = 0.45 if on_curve else 0.80
+        shift_dt = 0.9 if on_curve else 1.5
+        if (dist_robot_to_carrot < 1.0 and time_elapsed >= 0.8) or (dist_moved >= shift_thresh and time_elapsed >= shift_dt):
             self._last_pub_time = now_sec
             return True
 
@@ -832,6 +704,9 @@ class LaneBevCarrotNode(Node):
 
         frame = self._last_img
         fh, fw = frame.shape[:2]
+        if fw != self._img_w or fh != self._img_h:
+            self._img_w, self._img_h = fw, fh
+            self._fx, self._fy, self._cx, self._cy = compute_pinhole_intrinsics(fw, fh, self._hfov)
 
         # ── 1. TF: Robot & Camera in Map Frame ────────────────────────────────
         rx_map, ry_map, map_yaw = self._robot_x, self._robot_y, self._robot_yaw
@@ -930,6 +805,9 @@ class LaneBevCarrotNode(Node):
             dist_to_goal_safe = max(dist_to_goal, 0.01)
             goal_dir = np.array([goal_dx / dist_to_goal_safe, goal_dy / dist_to_goal_safe])
 
+            # Pull lookahead slightly closer on sharp curves to avoid cutting corners
+            eff_carrot_dist = self._carrot_dist * (1.0 - 0.30 * min(1.0, self._last_curvature))
+
             best_score = float('inf')
             for cand in projected_midpoints:
                 pt = cand['ground']
@@ -939,14 +817,16 @@ class LaneBevCarrotNode(Node):
                 if not self._is_safe(pt[0], pt[1]):
                     continue
 
-                # Progress along goal ray
+                # Progress along goal ray (allow slight negative projection on >90 deg curves
+                # so the robot stays on the road curve instead of cutting off-road)
                 c_vec = np.array([pt[0] - rx_map, pt[1] - ry_map])
-                proj = np.dot(c_vec, goal_dir)
-                if proj <= 0.0:
+                proj = float(np.dot(c_vec, goal_dir))
+                if proj <= -0.25 * max(d, 0.1):
                     continue
 
                 clearance = self._lateral_clearance(pt[0], pt[1])
-                score = abs(d - self._carrot_dist) - 0.4 * clearance
+                progress_norm = proj / max(d, 0.1)
+                score = abs(d - eff_carrot_dist) - 0.4 * clearance - 0.35 * progress_norm
                 if score < best_score:
                     best_score = score
                     carrot = pt
@@ -986,9 +866,10 @@ class LaneBevCarrotNode(Node):
                 mode = "LANE CENTERING (STRICT MIDPOINT)"
             else:
                 mode = "ROAD CENTERING (UNMARKED ROAD)"
+            eff_carrot_dist = self._carrot_dist * (1.0 - 0.30 * min(1.0, self._last_curvature))
             best_diff = float('inf')
             for cand in projected_midpoints:
-                diff = abs(cand['dist'] - self._carrot_dist)
+                diff = abs(cand['dist'] - eff_carrot_dist)
                 if diff < best_diff:
                     best_diff = diff
                     carrot = cand['ground']

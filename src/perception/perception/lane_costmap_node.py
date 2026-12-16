@@ -1,29 +1,18 @@
 """
 
-lane_costmap_node.py (v6 — Neural Semantic Perception & Adaptive Contrast)
---------------------------------------------------------------------------
-Zero-tuning, illumination-invariant road costmap generator for Mercury UGV.
+lane_costmap_node.py (v7 — Curved Ego-Lane + Low-Light Semantic Perception)
+---------------------------------------------------------------------------
+Illumination-invariant road costmap generator for Mercury UGV using
+`perception.lane_tracker_core.NeuralLaneTracker`.
 
-ARCHITECTURE:
-1. Deep Learning Semantic Segmentation:
-   - Evaluates frame through OpenVINO (with ONNX Runtime fallback)
-   - Predicts 4 semantic classes: Background (0), Drivable Road (1), Curbs (2), Markings (3)
-   - Handles asphalt vs concrete, sunlight, shadows, and pavement color shifts automatically.
-
-2. Illumination-Invariant Adaptive Top-Hat:
-   - Extracts local relative contrast stripes regardless of ambient brightness or white/yellow color.
-   - Merges with neural markings to guarantee zero dropout on faded paint or competition turf.
-
-3. Persistent Lethal Costmap:
-   - Projects lane boundaries and outer edges to ground as solid lethal walls (value 100).
-   - Marks drivable track corridor as free space (value 0).
-   - Maintains boundary persistence so Nav2 costmap never loses walls during stops.
-
-4. Road Corridor Publisher:
-   - Publishes /perception/road_mask (binary image) directly to lane_bev_carrot_node.
+Publishes:
+  - /perception/road_costmap    (OccupancyGrid, lethal walls + free interior)
+  - /perception/semantic_mask   (mono8 4-class mask 0/1/2/3 for downstream nodes)
+  - /perception/road_mask       (mono8 binary drivable surface mask)
+  - /perception/lane_debug/image (BGR debug overlay)
 """
 
-import math, os, json, time
+import math
 import numpy as np
 import cv2
 
@@ -39,7 +28,15 @@ import tf2_ros
 from cv_bridge import CvBridge
 from nav_msgs.msg import OccupancyGrid
 from sensor_msgs.msg import Image
-from ament_index_python.packages import get_package_share_directory
+
+from perception.lane_tracker_core import (
+    NeuralLaneTracker,
+    TrackerConfig,
+    build_roi_profiles,
+    compute_pinhole_intrinsics,
+    load_segmentation_engine,
+    resolve_model_path,
+)
 
 
 _R_OPT_TO_LINK = np.array(
@@ -89,13 +86,11 @@ class LaneCostmapNode(Node):
         self.declare_parameter('blob_max_circularity', 0.35)
         self.declare_parameter('blob_min_area',    60)
 
-        # Hough parameters
+        # Legacy parameters declared for launch compatibility
         self.declare_parameter('hough_min_len',    20.0)
         self.declare_parameter('hough_max_gap',    40.0)
         self.declare_parameter('hough_threshold',  15)
         self.declare_parameter('min_span_frac',    0.03)
-
-        # Legacy parameters declared for launch compatibility
         self.declare_parameter('white_v_min',     170)
         self.declare_parameter('white_s_max',      60)
         self.declare_parameter('obstacle_pixels_outside', 48)
@@ -119,15 +114,6 @@ class LaneCostmapNode(Node):
         self._sample_rows    = int(_p('sample_rows'))
         self._skip_n         = int(_p('process_every_n'))
         self._lethal_px      = int(_p('lethal_band_px'))
-        self._blob_min_asp   = float(_p('blob_min_aspect'))
-        self._blob_max_circ  = float(_p('blob_max_circularity'))
-        self._blob_min_area  = int(_p('blob_min_area'))
-        self._hough_min_len  = float(_p('hough_min_len'))
-        self._hough_max_gap  = float(_p('hough_max_gap'))
-        self._hough_thresh   = int(_p('hough_threshold'))
-        self._min_span_frac  = float(_p('min_span_frac'))
-        self._white_v_min    = int(_p('white_v_min'))
-        self._white_s_max    = int(_p('white_s_max'))
 
         # ── Grid & Optics ───────────────────────────────────────────────────
         self._grid_w = int(round(map_w_m  / self._res))
@@ -142,9 +128,9 @@ class LaneCostmapNode(Node):
         self._decay_sec    = 60.0    # 60s persistence: walls never decay into thin air
         self._frame_count  = 0
 
-        # ── Initialize Neural Perception Model ──────────────────────────────
-        self._nn_backend = None
-        self._init_neural_model()
+        # ── Initialize Shared Neural Tracker ─────────────────────────────────
+        self._nn_backend = 'None'
+        self._tracker = self._init_tracker()
 
         # ── TF ───────────────────────────────────────────────────────────────
         self._tf_buf = tf2_ros.Buffer()
@@ -167,6 +153,8 @@ class LaneCostmapNode(Node):
             OccupancyGrid, '/perception/road_costmap', latched_qos)
         self._road_mask_pub = self.create_publisher(
             Image, '/perception/road_mask', sensor_qos)
+        self._semantic_mask_pub = self.create_publisher(
+            Image, '/perception/semantic_mask', sensor_qos)
         self._debug_pub = self.create_publisher(
             Image, '/perception/lane_debug/image', sensor_qos)
 
@@ -176,227 +164,26 @@ class LaneCostmapNode(Node):
         self.create_timer(1.0 / rate, self._publish_costmap)
 
         self.get_logger().info(
-            f'LaneCostmapNode v6 [Neural] | backend={self._nn_backend} | '
+            f'LaneCostmapNode v7 [Curved + LowLight] | backend={self._nn_backend} | '
             f'grid={self._grid_w}×{self._grid_h} @ {self._res}m/cell | '
             f'lethal_band={self._lethal_px}px')
 
-    def _init_neural_model(self):
-        """Initializes OpenVINO or ONNX Runtime inference engine."""
-        model_paths = []
+    def _init_tracker(self) -> NeuralLaneTracker:
+        """Initializes shared NeuralLaneTracker with OpenVINO / ONNX Runtime."""
+        cfg = TrackerConfig(roi_top_frac=self._roi_top)
+        model_path = resolve_model_path()
+        if not model_path:
+            self.get_logger().error('road_segmentation.onnx not found in perception package or workspace')
+            return NeuralLaneTracker(cfg=cfg, is_video=True)
+
         try:
-            pkg_share = get_package_share_directory('perception')
-            model_paths.append(os.path.join(pkg_share, 'models', 'road_segmentation.onnx'))
-        except Exception:
-            pass
-        model_paths.append('/home/ario/leap/documents/ugv/mercury/src/perception/models/road_segmentation.onnx')
-
-        chosen_path = None
-        for p in model_paths:
-            if os.path.exists(p):
-                chosen_path = p
-                break
-
-        if not chosen_path:
-            self.get_logger().error(f'Model file not found in paths: {model_paths}')
-            return
-
-        # 1. Try Intel OpenVINO
-        try:
-            import openvino as ov
-            core = ov.Core()
-            model = core.read_model(chosen_path)
-            self._compiled_model = core.compile_model(model, 'CPU')
-            self._ov_output = self._compiled_model.output(0)
-            self._nn_backend = 'OpenVINO-CPU'
-            self.get_logger().info(f'Loaded model with OpenVINO from {chosen_path}')
-            return
+            compiled, out_layer, backend = load_segmentation_engine(model_path)
+            self._nn_backend = backend
+            self.get_logger().info(f'Loaded model with {backend} from {model_path}')
+            return NeuralLaneTracker(compiled, out_layer, cfg=cfg, is_video=True)
         except Exception as e:
-            self.get_logger().warn(f'OpenVINO initialization failed: {e}. Falling back to ONNX Runtime.')
-
-        # 2. Try ONNX Runtime
-        try:
-            import onnxruntime as ort
-            self._ort_session = ort.InferenceSession(chosen_path, providers=['CPUExecutionProvider'])
-            self._ort_input_name = self._ort_session.get_inputs()[0].name
-            self._nn_backend = 'ONNXRuntime-CPU'
-            self.get_logger().info(f'Loaded model with ONNX Runtime from {chosen_path}')
-            return
-        except Exception as e:
-            self.get_logger().error(f'ONNX Runtime initialization failed: {e}')
-
-    def _infer_semantic_mask(self, frame: np.ndarray) -> np.ndarray:
-        """Runs segmentation inference and returns full-res (H, W) class map: 0=BG, 1=Road, 2=Curb, 3=Mark."""
-        fh, fw = frame.shape[:2]
-        # Raw 0-255 float32 values (model trained on unscaled BGR floats)
-        inp = cv2.resize(frame, (896, 512)).astype(np.float32)
-
-        if self._nn_backend == 'OpenVINO-CPU':
-            res = self._compiled_model([inp[np.newaxis, ...]])[self._ov_output][0]
-            pred = np.argmax(res, axis=-1).astype(np.uint8)
-        elif self._nn_backend == 'ONNXRuntime-CPU':
-            res = self._ort_session.run(None, {self._ort_input_name: inp[np.newaxis, ...]})[0][0]
-            pred = np.argmax(res, axis=-1).astype(np.uint8)
-        else:
-            # Fallback: simple brightness proxy if model unavailable
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            return (gray > 180).astype(np.uint8) * 3
-
-        return cv2.resize(pred, (fw, fh), interpolation=cv2.INTER_NEAREST)
-
-    def _filter_blobs(self, mask: np.ndarray) -> np.ndarray:
-        """Filters out round pothole blobs using aspect ratio and circularity gates."""
-        out = np.zeros_like(mask)
-        contours, _ = cv2.findContours(
-            mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-        for cnt in contours:
-            area = cv2.contourArea(cnt)
-            if area < self._blob_min_area:
-                continue
-
-            rect = cv2.minAreaRect(cnt)
-            w, h = rect[1]
-            if w < 1.0 or h < 1.0:
-                continue
-            aspect = max(w, h) / min(w, h)
-            if aspect < self._blob_min_asp:
-                continue
-
-            perimeter = cv2.arcLength(cnt, closed=True)
-            if perimeter < 1.0:
-                continue
-            circularity = (4.0 * math.pi * area) / (perimeter * perimeter)
-            if circularity >= self._blob_max_circ:
-                continue
-
-            cv2.drawContours(out, [cnt], -1, 255, cv2.FILLED)
-
-        return out
-
-    def _detect_lines(self, frame: np.ndarray, pred_classes: np.ndarray):
-        """
-        Extracts lane boundaries using semantic marks + curbs + adaptive Top-Hat + HSV white lines.
-        Tracks boundary profiles row-by-row so curves and straight roads are followed cleanly.
-        Returns (left_profile, right_profile, roi_y, roi_h, fw, drivable_corridor, closed_mask).
-        """
-        fh, fw = frame.shape[:2]
-        roi_y  = int(fh * self._roi_top)
-        roi_frame = frame[roi_y:fh, :]
-        roi_pred  = pred_classes[roi_y:fh, :]
-        roi_h     = roi_frame.shape[0]
-        img_cx    = fw / 2.0
-
-        # 1. Neural detections: Markings (3) and Curbs (2)
-        neural_markings = ((roi_pred == 3) | (roi_pred == 2)).astype(np.uint8) * 255
-
-        # 2. HSV white detection for white lines on asphalt
-        hsv_roi = cv2.cvtColor(roi_frame, cv2.COLOR_BGR2HSV)
-        white_hsv = cv2.inRange(
-            hsv_roi,
-            np.array([0, 0, self._white_v_min]),
-            np.array([180, self._white_s_max, 255])
-        )
-
-        # 3. Adaptive Top-Hat on road surface
-        gray_roi = cv2.cvtColor(roi_frame, cv2.COLOR_BGR2GRAY)
-        tophat = cv2.morphologyEx(
-            gray_roi, cv2.MORPH_TOPHAT,
-            cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15)))
-        road_surface_roi = (roi_pred == 1) | (roi_pred == 2) | (roi_pred == 3)
-        tophat_road = np.where(road_surface_roi, tophat, 0)
-        p90 = np.percentile(tophat_road[tophat_road > 0], 85) if np.any(tophat_road > 0) else 40.0
-        bright_stripes = ((tophat_road > max(25.0, p90))).astype(np.uint8) * 255
-
-        # Merge evidence of white lane boundaries and curbs
-        raw_boundary_mask = cv2.bitwise_or(neural_markings, bright_stripes)
-        raw_boundary_mask = cv2.bitwise_or(raw_boundary_mask, white_hsv)
-
-        # Filter pothole / round blobs
-        clean_boundary_mask = self._filter_blobs(raw_boundary_mask)
-
-        # Bridge gaps in dashes
-        k = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 25))
-        closed_mask = cv2.morphologyEx(clean_boundary_mask, cv2.MORPH_CLOSE, k)
-
-        # Clean road mask from neural predictions
-        drivable_road = ((pred_classes == 1) | (pred_classes == 3)).astype(np.uint8) * 255
-        kernel_clean = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
-        drivable_clean = cv2.morphologyEx(drivable_road, cv2.MORPH_CLOSE, kernel_clean)
-
-        # White line evidence on and bordering road
-        white_lines = cv2.bitwise_or(neural_markings, white_hsv)
-        white_lines = cv2.bitwise_and(white_lines, cv2.dilate(drivable_clean[roi_y:fh, :], kernel_clean, iterations=2))
-
-        # 4. Extract left and right white lane line pixels
-        bottom_road_y = roi_y
-        for y in range(fh - 1, roi_y, -1):
-            if np.count_nonzero(drivable_clean[y, :]) > 30:
-                bottom_road_y = y
-                break
-
-        mid_x = fw // 2
-        l_mask = white_lines[:(bottom_road_y - roi_y), :mid_x]
-        r_mask = white_lines[:(bottom_road_y - roi_y), mid_x:]
-
-        l_pts = np.where(l_mask > 0)
-        r_pts = np.where(r_mask > 0)
-
-        # Fit true linear perspective lines (x = m * y + b) through white lane markings
-        p_left = None
-        p_right = None
-        nom_half_w = fw * 0.28
-
-        if len(l_pts[0]) >= 30:
-            l_ys = l_pts[0] + roi_y
-            l_xs = l_pts[1]
-            p_left = np.polyfit(l_ys, l_xs, 1)
-
-        if len(r_pts[0]) >= 30:
-            r_ys = r_pts[0] + roi_y
-            r_xs = r_pts[1] + mid_x
-            p_right = np.polyfit(r_ys, r_xs, 1)
-
-        if p_left is None and p_right is not None:
-            p_left = np.array([p_right[0], p_right[1] - 2 * nom_half_w])
-        elif p_right is None and p_left is not None:
-            p_right = np.array([p_left[0], p_left[1] + 2 * nom_half_w])
-        elif p_left is None and p_right is None:
-            p_left = np.array([-0.8, img_cx - nom_half_w])
-            p_right = np.array([0.8, img_cx + nom_half_w])
-
-        left_profile = np.zeros(roi_h, dtype=np.float32)
-        right_profile = np.zeros(roi_h, dtype=np.float32)
-        left_poly = []
-        right_poly = []
-
-        for y in range(roi_h):
-            full_y = roi_y + y
-            if full_y <= bottom_road_y:
-                lx = float(np.clip(p_left[0] * full_y + p_left[1], 0, fw - 1))
-                rx = float(np.clip(p_right[0] * full_y + p_right[1], 0, fw - 1))
-                if rx <= lx + 20:
-                    lx = img_cx - nom_half_w
-                    rx = img_cx + nom_half_w
-                left_poly.append((int(round(lx)), full_y))
-                right_poly.append((int(round(rx)), full_y))
-            elif y > 0:
-                lx = left_profile[y - 1]
-                rx = right_profile[y - 1]
-            else:
-                lx = img_cx - nom_half_w
-                rx = img_cx + nom_half_w
-
-            left_profile[y] = lx
-            right_profile[y] = rx
-
-        # 5. Drivable corridor construction:
-        # Strictly between left and right white lane boundaries
-        drivable_corridor = np.zeros((fh, fw), dtype=np.uint8)
-        if len(left_poly) >= 2 and len(right_poly) >= 2:
-            poly_pts = np.array(left_poly + right_poly[::-1], dtype=np.int32)
-            cv2.fillPoly(drivable_corridor, [poly_pts], 255)
-
-        return left_profile, right_profile, roi_y, roi_h, fw, drivable_corridor, white_lines
+            self.get_logger().error(f'Neural model initialization failed: {e}')
+            return NeuralLaneTracker(cfg=cfg, is_video=True)
 
     def _project(self, u, v, cam_pos, R_map, robot_pos, robot_fwd):
         """Ray-casts image pixel (u, v) into ground (z=0) in map frame."""
@@ -449,90 +236,97 @@ class LaneCostmapNode(Node):
             self.get_logger().warn(f'cv_bridge: {e}')
             return
 
-        # Run Neural Segmentation & Line Detection
-        pred_classes = self._infer_semantic_mask(frame)
+        res = self._tracker.process_frame(frame)
+        fh, fw = frame.shape[:2]
+        if fw != self._img_w or fh != self._img_h:
+            self._img_w, self._img_h = fw, fh
+            self._fx, self._fy, self._cx, self._cy = compute_pinhole_intrinsics(fw, fh, self._hfov)
+        roi_y = res['roi_y']
+        roi_h = max(1, fh - roi_y)
+        drivable_mask = res['corridor_mask']
+        has_corridor = res['mode'] != 'NO_ROAD' and res['poly_l'] is not None and res['poly_r'] is not None
 
-        left_profile, right_profile, roi_y, roi_h, fw, drivable_mask, closed_mask = \
-            self._detect_lines(frame, pred_classes)
+        if has_corridor:
+            left_profile, right_profile, _ = build_roi_profiles(
+                res['poly_l'], res['poly_r'], roi_y, roi_h, fw, res['y_eval_bot']
+            )
+        else:
+            left_profile = np.zeros(roi_h, dtype=np.float32)
+            right_profile = np.zeros(roi_h, dtype=np.float32)
 
-        # Publish clean drivable mask for carrot follower immediately
+        # Publish shared masks so lane_bev_carrot & lane_detection avoid duplicate inference
         try:
-            road_mask_msg = self._bridge.cv2_to_imgmsg(drivable_mask, encoding='mono8')
+            sem_msg = self._bridge.cv2_to_imgmsg(res['pred'], encoding='mono8')
+            sem_msg.header = msg.header
+            self._semantic_mask_pub.publish(sem_msg)
+
+            road_mask_msg = self._bridge.cv2_to_imgmsg(res['drivable_surface'], encoding='mono8')
             road_mask_msg.header = msg.header
             self._road_mask_pub.publish(road_mask_msg)
         except Exception:
             pass
 
-        # Lookup camera & robot TF for 3D Costmap Projection
-        try:
-            cam_tf = self._tf_buf.lookup_transform(
-                'map', 'camera_link', rclpy.time.Time(),
-                timeout=rclpy.duration.Duration(seconds=0.05))
-            rob_tf = self._tf_buf.lookup_transform(
-                'map', 'base_link', rclpy.time.Time(),
-                timeout=rclpy.duration.Duration(seconds=0.05))
-        except tf2_ros.TransformException:
-            return
+        if has_corridor:
+            try:
+                cam_tf = self._tf_buf.lookup_transform(
+                    'map', 'camera_link', rclpy.time.Time(),
+                    timeout=rclpy.duration.Duration(seconds=0.05))
+                rob_tf = self._tf_buf.lookup_transform(
+                    'map', 'base_link', rclpy.time.Time(),
+                    timeout=rclpy.duration.Duration(seconds=0.05))
+            except tf2_ros.TransformException:
+                return
 
-        t = cam_tf.transform.translation
-        cam_pos = np.array([t.x, t.y, t.z], dtype=np.float64)
-        R_cam   = _quat_to_rot(cam_tf.transform.rotation)
+            t = cam_tf.transform.translation
+            cam_pos = np.array([t.x, t.y, t.z], dtype=np.float64)
+            R_cam   = _quat_to_rot(cam_tf.transform.rotation)
 
-        rt = rob_tf.transform.translation
-        robot_pos = np.array([rt.x, rt.y], dtype=np.float64)
-        R_rob     = _quat_to_rot(rob_tf.transform.rotation)
-        robot_fwd = (R_rob @ np.array([1.0, 0.0, 0.0]))[:2]
+            rt = rob_tf.transform.translation
+            robot_pos = np.array([rt.x, rt.y], dtype=np.float64)
+            R_rob     = _quat_to_rot(rob_tf.transform.rotation)
+            robot_fwd = (R_rob @ np.array([1.0, 0.0, 0.0]))[:2]
 
-        # ── Paint Costmap with Solid Lethal Boundaries ───────────────────────
-        step = max(1, roi_h // max(1, self._sample_rows))
-        roi_sample_end = int(roi_h * 0.75)
+            step = max(1, roi_h // max(1, self._sample_rows))
+            roi_sample_start = min(roi_h - 1, max(0, res['y_eval_top'] - roi_y))
+            roi_sample_end = min(roi_h, max(roi_sample_start + 1, res['y_eval_bot'] - roi_y))
 
-        for y_roi in range(0, roi_sample_end, step):
-            y_full = float(y_roi + roi_y)
-            lx = float(left_profile[y_roi])
-            rx = float(right_profile[y_roi])
+            for y_roi in range(roi_sample_start, roi_sample_end, step):
+                y_full = float(y_roi + roi_y)
+                lx = float(left_profile[y_roi])
+                rx = float(right_profile[y_roi])
 
-            # Mark left boundary lethal wall extending outwards
-            for du in range(0, self._lethal_px * 2, 4):
-                cell = self._project(lx - du, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
-                if cell:
-                    self._mark(cell[0], cell[1], 100)
-
-            # Mark right boundary lethal wall extending outwards
-            for du in range(0, self._lethal_px * 2, 4):
-                cell = self._project(rx + du, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
-                if cell:
-                    self._mark(cell[0], cell[1], 100)
-
-            # Mark interior drivable corridor as free space (0)
-            inner_lx = lx + self._lethal_px
-            inner_rx = rx - self._lethal_px
-            if inner_rx > inner_lx:
-                for u in np.arange(inner_lx, inner_rx, 8.0):
-                    cell = self._project(u, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
+                for du in range(0, self._lethal_px * 2, 4):
+                    cell = self._project(lx - du, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
                     if cell:
-                        self._mark(cell[0], cell[1], 0)
+                        self._mark(cell[0], cell[1], 100)
 
-        # ── Visual Debug Overlay for RViz ────────────────────────────────────
-        debug_vis = frame.copy()
-        # Green tint for drivable road
-        green_overlay = np.zeros_like(frame)
-        green_overlay[drivable_mask > 0] = [0, 180, 0]
-        debug_vis = cv2.addWeighted(debug_vis, 0.8, green_overlay, 0.4, 0)
+                for du in range(0, self._lethal_px * 2, 4):
+                    cell = self._project(rx + du, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
+                    if cell:
+                        self._mark(cell[0], cell[1], 100)
 
-        # Highlight detected boundary markings in bright yellow/cyan
-        debug_vis[roi_y:, :][closed_mask > 0] = [0, 255, 255]
+                inner_lx = lx + self._lethal_px
+                inner_rx = rx - self._lethal_px
+                if inner_rx > inner_lx:
+                    for u in np.arange(inner_lx, inner_rx, 8.0):
+                        cell = self._project(u, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
+                        if cell:
+                            self._mark(cell[0], cell[1], 0)
 
-        # Draw left/right boundary curves
-        l_pts = [(int(np.clip(left_profile[y], 0, fw - 1)), y + roi_y) for y in range(0, roi_h, 6)]
-        if len(l_pts) >= 2:
-            cv2.polylines(debug_vis, [np.array(l_pts, dtype=np.int32)], False, (255, 0, 0), 2)
-        r_pts = [(int(np.clip(right_profile[y], 0, fw - 1)), y + roi_y) for y in range(0, roi_h, 6)]
-        if len(r_pts) >= 2:
-            cv2.polylines(debug_vis, [np.array(r_pts, dtype=np.int32)], False, (0, 0, 255), 2)
+        debug_vis = res['enhanced'].copy()
+        if has_corridor:
+            green_overlay = np.zeros_like(debug_vis)
+            green_overlay[drivable_mask > 0] = [0, 180, 0]
+            debug_vis = cv2.addWeighted(debug_vis, 0.8, green_overlay, 0.4, 0)
+            debug_vis[res['is_mark']] = [0, 255, 255]
 
-        cv2.putText(debug_vis, f'Neural LaneCostmap | Backend: {self._nn_backend}',
-                    (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+            if len(res['pts_l']) >= 2:
+                cv2.polylines(debug_vis, [np.array(res['pts_l'], dtype=np.int32)], False, (255, 0, 0), 2)
+            if len(res['pts_r']) >= 2:
+                cv2.polylines(debug_vis, [np.array(res['pts_r'], dtype=np.int32)], False, (0, 0, 255), 2)
+
+        cv2.putText(debug_vis, f'LaneCostmap ({res["mode"]}) | {self._nn_backend}',
+                    (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
 
         try:
             dbg_msg = self._bridge.cv2_to_imgmsg(debug_vis, encoding='bgr8')
