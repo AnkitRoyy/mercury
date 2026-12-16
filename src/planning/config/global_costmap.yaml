@@ -75,5 +75,5 @@ global_costmap:
 
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        inflation_radius: 0.55          # 55cm: safely exceeds 80x80cm circumscribed radius (57cm)
-        cost_scaling_factor: 3.5        # Steep gradient gives wide zero-cost driving valley in lane center
+        inflation_radius: 0.75          # 75cm: safely exceeds 80x80cm circumscribed radius (~0.60m w/ padding)
+        cost_scaling_factor: 3.0        # Smooth repulsive gradient around obstacles

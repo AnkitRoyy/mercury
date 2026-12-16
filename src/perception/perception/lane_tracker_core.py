@@ -19,13 +19,13 @@ import numpy as np
 @dataclass
 class TrackerConfig:
     roi_top_frac: float = 0.35
-    roi_bot_frac: float = 0.90
+    roi_bot_frac: float = 1.0
     # Confidence & low-light enhancement
     mark_conf_margin: float = 0.0
     low_light_thresh: float = 95.0
     clahe_clip_max: float = 3.5
     gamma_min: float = 0.62
-    boost_white_marks: bool = True
+    boost_white_marks: bool = False
     # Curve & lane fitting
     poly_degree: int = 2
     min_lane_pts: int = 6
@@ -180,8 +180,8 @@ def fit_robust_poly(ys, xs, deg: int, fw: int):
         a, b, _ = poly
         s_top = abs(2.0 * a * y_min + b)
         s_bot = abs(2.0 * a * y_max + b)
-        max_quad_bend = 0.85 * fw / max(1.0, span * span)
-        if abs(a) > max_quad_bend or max(s_top, s_bot) > 2.6:
+        max_quad_bend = 0.35 * fw / max(1.0, span * span)
+        if abs(a) > max_quad_bend or max(s_top, s_bot) > 2.2:
             poly_lin = np.polyfit(ys_arr, xs_arr, 1)
             poly = np.array([0.0, poly_lin[0], poly_lin[1]], dtype=np.float64)
             use_deg = 1
@@ -192,11 +192,11 @@ def fit_robust_poly(ys, xs, deg: int, fw: int):
 
 
 def extract_candidate_polylines(is_mark: np.ndarray, y_top: int, y_bot: int, fw: int):
-    """Scan bottom-up and link lane-marking segments across dash gaps using predicted slope."""
+    """Scan bottom-up and link neural lane-marking segments across dash gaps using predicted slope."""
     tracks = []
-    max_link_dx = max(24.0, 0.045 * fw)
+    max_link_dx = max(16.0, 0.025 * fw)
     max_gap_dy = max(48, int(0.14 * max(1, y_bot - y_top)))
-    min_seg_gap = max(14, int(0.022 * fw))
+    min_seg_gap = max(5, int(0.008 * fw))
 
     for y in range(y_bot, y_top, -4):
         cols = np.where(is_mark[y, :])[0]
@@ -206,7 +206,7 @@ def extract_candidate_polylines(is_mark: np.ndarray, y_top: int, y_bot: int, fw:
         splits = np.where(np.diff(cols) > min_seg_gap)[0] + 1
         segs = np.split(cols, splits)
         seg_centers = [
-            float(np.median(s)) for s in segs if (s[-1] - s[0]) <= 0.14 * fw
+            float(np.median(s)) for s in segs if (s[-1] - s[0]) <= 0.12 * fw
         ]
 
         used_tracks = set()
@@ -221,7 +221,7 @@ def extract_candidate_polylines(is_mark: np.ndarray, y_top: int, y_bot: int, fw:
                     continue
                 x_pred = t['x_last'] + t['vx'] * dy
                 dist = abs(cx - x_pred)
-                tol = max_link_dx + 0.35 * dy
+                tol = max_link_dx + 0.25 * dy
                 if dist <= tol and dist < best_dist:
                     best_dist = dist
                     best_t = ti
@@ -273,19 +273,22 @@ def select_ego_lane(tracks, drivable_surface, y_top: int, y_bot: int,
                 w_bot = r_tr['x_bot'] - l_tr['x_bot']
                 w_ref = r_tr['x_ref'] - l_tr['x_ref']
 
-                if w_bot < max(55.0, 0.16 * fw) or w_bot > 1.15 * fw or w_ref < 30.0:
+                if w_bot < max(55.0, 0.16 * fw) or w_bot > 2.2 * fw or w_ref < max(35.0, 0.10 * fw):
+                    continue
+                if l_tr['x_ref'] >= mid_x + 0.15 * fw or r_tr['x_ref'] <= mid_x - 0.15 * fw:
                     continue
 
-                lane_mid_bot = 0.5 * (l_tr['x_bot'] + r_tr['x_bot'])
-                if abs(lane_mid_bot - mid_x) > 0.36 * fw:
+                lane_mid_ref = 0.5 * (l_tr['x_ref'] + r_tr['x_ref'])
+                if abs(lane_mid_ref - mid_x) > 0.38 * fw:
                     continue
 
-                score = abs(lane_mid_bot - mid_x) * 1.1 + abs(w_bot - expected_width) * 0.9
-                score -= 0.5 * (l_tr['span'] + r_tr['span'])
+                # Prefer long, consistent neural lane markings centered around the ego path
+                score = abs(lane_mid_ref - mid_x) * 1.1
+                score -= 1.2 * (l_tr['span'] + r_tr['span'])
                 if prev_l_poly is not None and prev_r_poly is not None:
-                    pl_b = float(np.polyval(prev_l_poly, y_bot))
-                    pr_b = float(np.polyval(prev_r_poly, y_bot))
-                    score += 0.65 * (abs(l_tr['x_bot'] - pl_b) + abs(r_tr['x_bot'] - pr_b))
+                    pl_r = float(np.polyval(prev_l_poly, y_ref))
+                    pr_r = float(np.polyval(prev_r_poly, y_ref))
+                    score += 0.70 * (abs(l_tr['x_ref'] - pl_r) + abs(r_tr['x_ref'] - pr_r))
 
                 if score < best_score:
                     best_score = score
@@ -324,14 +327,6 @@ def select_ego_lane(tracks, drivable_surface, y_top: int, y_bot: int,
             poly_r, _ = fit_robust_poly(road_r_ys, road_r_xs, deg, fw)
             if poly_r is not None:
                 return best_tr['poly'], poly_r, "LANE_CENTERING", m_ys, road_r_ys
-
-        if best_tr['x_ref'] < mid_x:
-            poly_r = best_tr['poly'].copy()
-            poly_r[2] += expected_width
-            return best_tr['poly'], poly_r, "LANE_CENTERING", m_ys, []
-        poly_l = best_tr['poly'].copy()
-        poly_l[2] -= expected_width
-        return poly_l, best_tr['poly'], "LANE_CENTERING", [], m_ys
 
     return None, None, "NO_ROAD", [], []
 
@@ -373,7 +368,10 @@ class NeuralLaneTracker:
         roi_bot = min(fh - 1, max(roi_y + 20, int(fh * self.cfg.roi_bot_frac)))
         mid_x = fw // 2
 
-        enhanced, mean_bright, enhance_str = enhance_low_light(frame, self.cfg)
+        # Pure neural pipeline: pass original frame directly without OpenCV CLAHE/HSV heuristics
+        enhanced = frame
+        mean_bright = float(np.mean(frame))
+        enhance_str = 0.0
 
         t0 = time.time()
         if pred_classes is not None:
@@ -386,9 +384,8 @@ class NeuralLaneTracker:
             inp = cv2.resize(enhanced, (896, 512)).astype(np.float32)
             res = self.compiled([inp[np.newaxis, ...]])[self.out_layer][0]
             pred = np.argmax(res, axis=-1).astype(np.uint8)
-            if self.cfg.mark_conf_margin > 0.0 or enhance_str >= 0.20:
-                margin = max(self.cfg.mark_conf_margin, 0.5 * enhance_str)
-                low_conf_mark = (pred == 3) & ((res[:, :, 3] - res[:, :, 0]) < margin)
+            if self.cfg.mark_conf_margin > 0.0:
+                low_conf_mark = (pred == 3) & ((res[:, :, 3] - res[:, :, 0]) < self.cfg.mark_conf_margin)
                 pred[low_conf_mark] = 1
             pred_orig = cv2.resize(pred, (fw, fh), interpolation=cv2.INTER_NEAREST)
             is_road = (pred_orig == 1)
@@ -406,19 +403,16 @@ class NeuralLaneTracker:
             is_mark = np.zeros((fh, fw), dtype=bool)
         dt_ms = (time.time() - t0) * 1000.0
 
-        if self.cfg.boost_white_marks and enhance_str >= 0.20:
-            is_mark = boost_markings(enhanced, is_road, is_mark, roi_y, roi_bot, enhance_str)
-
         drivable_surface = (is_road | is_mark).astype(np.uint8) * 255
-        total_road_px = int(np.count_nonzero(drivable_surface[roi_y:roi_bot, :]))
-        roi_luma_std = float(np.std(frame[roi_y:roi_bot, :]))
+        total_road_px = int(np.count_nonzero(drivable_surface[roi_y:roi_bot + 1, :]))
+        roi_luma_std = float(np.std(frame[roi_y:roi_bot + 1, :]))
         has_basic_vis = (
             mean_bright >= 6.0
             and roi_luma_std >= 4.0
-            and total_road_px >= int(0.010 * fw * (roi_bot - roi_y))
+            and total_road_px >= int(0.010 * fw * (roi_bot + 1 - roi_y))
         )
 
-        road_rows = np.where(np.sum(drivable_surface[roi_y:roi_bot, :], axis=1) >= max(20, int(0.05 * fw)))[0]
+        road_rows = np.where(np.sum(drivable_surface[roi_y:roi_bot + 1, :], axis=1) >= max(20, int(0.05 * fw)))[0]
         if len(road_rows) > 0:
             y_road_top = int(roi_y + road_rows[0])
             y_road_bot = int(roi_y + road_rows[-1])
@@ -510,9 +504,14 @@ class NeuralLaneTracker:
 
             if len(valid_idx) >= 6:
                 eval_ys = eval_ys_all[valid_idx]
-                xl = np.clip(xl_all[valid_idx], 0, fw - 1)
-                xr = np.clip(xr_all[valid_idx], 0, fw - 1)
-                mid_xs = 0.5 * (xl + xr)
+                xl_raw = xl_all[valid_idx]
+                xr_raw = xr_all[valid_idx]
+                # Softly bound off-screen extrapolation so a steep edge never drags the centerline into a corner
+                xl_mid = np.clip(xl_raw, -0.08 * fw, fw - 1)
+                xr_mid = np.clip(xr_raw, 0.0, 1.08 * fw)
+                mid_xs = np.clip(0.5 * (xl_mid + xr_mid), 0, fw - 1)
+                xl = np.clip(xl_raw, 0, fw - 1)
+                xr = np.clip(xr_raw, 0, fw - 1)
 
                 pts_l = [(int(round(x)), int(round(y))) for x, y in zip(xl, eval_ys)]
                 pts_r = [(int(round(x)), int(round(y))) for x, y in zip(xr, eval_ys)]
@@ -587,24 +586,30 @@ def compute_pinhole_intrinsics(img_w: int, img_h: int, hfov: float):
     return fx, fx, img_w / 2.0, img_h / 2.0
 
 
-def build_roi_profiles(poly_l, poly_r, roi_y: int, roi_h: int, fw: int, y_eval_bot: int):
+def build_roi_profiles(poly_l, poly_r, roi_y: int, roi_h: int, fw: int, y_eval_bot: int, y_eval_top: int = 0):
     """Sample left/right/mid x-profiles across [roi_y, roi_y + roi_h) from fitted polynomials."""
     left_profile = np.zeros(roi_h, dtype=np.float32)
     right_profile = np.zeros(roi_h, dtype=np.float32)
     mid_profile = np.zeros(roi_h, dtype=np.float32)
     nom_half_w = fw * 0.25
     img_cx = fw * 0.5
+    y_start = max(roi_y, int(y_eval_top))
 
     for y in range(roi_h):
         full_y = roi_y + y
         if poly_l is not None and poly_r is not None and full_y <= y_eval_bot:
-            lx = float(np.clip(np.polyval(poly_l, full_y), 0, fw - 1))
-            rx = float(np.clip(np.polyval(poly_r, full_y), 0, fw - 1))
+            eval_y = max(full_y, y_start)
+            lx_raw = float(np.polyval(poly_l, eval_y))
+            rx_raw = float(np.polyval(poly_r, eval_y))
+            lx = float(np.clip(lx_raw, 0, fw - 1))
+            rx = float(np.clip(rx_raw, 0, fw - 1))
             if rx <= lx + 20.0:
                 mid = 0.5 * (lx + rx)
                 lx = max(0.0, mid - nom_half_w)
                 rx = min(float(fw - 1), mid + nom_half_w)
-            mid = 0.5 * (lx + rx)
+            lx_m = float(np.clip(lx_raw, -0.08 * fw, fw - 1))
+            rx_m = float(np.clip(rx_raw, 0.0, 1.08 * fw))
+            mid = float(np.clip(0.5 * (lx_m + rx_m), 0, fw - 1))
         elif y > 0:
             lx = float(left_profile[y - 1])
             rx = float(right_profile[y - 1])
