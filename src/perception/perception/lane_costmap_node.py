@@ -125,7 +125,7 @@ class LaneCostmapNode(Node):
 
         self._grid         = np.full(self._grid_w * self._grid_h, -1, dtype=np.int8)
         self._lethal_stamp = np.zeros(self._grid_w * self._grid_h, dtype=np.float64)
-        self._decay_sec    = 60.0    # 60s persistence: walls never decay into thin air
+        self._decay_sec    = 4.0     # Short decay clears skewed turn walls rapidly while active views refresh
         self._frame_count  = 0
 
         # ── Initialize Shared Neural Tracker ─────────────────────────────────
@@ -184,6 +184,18 @@ class LaneCostmapNode(Node):
         except Exception as e:
             self.get_logger().error(f'Neural model initialization failed: {e}')
             return NeuralLaneTracker(cfg=cfg, is_video=True)
+
+    def _lookup_tf_synced(self, target_frame: str, source_frame: str, stamp_msg):
+        if stamp_msg is not None and (stamp_msg.sec > 0 or stamp_msg.nanosec > 0):
+            try:
+                return self._tf_buf.lookup_transform(
+                    target_frame, source_frame, rclpy.time.Time.from_msg(stamp_msg),
+                    timeout=rclpy.duration.Duration(seconds=0.05))
+            except tf2_ros.TransformException:
+                pass
+        return self._tf_buf.lookup_transform(
+            target_frame, source_frame, rclpy.time.Time(),
+            timeout=rclpy.duration.Duration(seconds=0.05))
 
     def _project(self, u, v, cam_pos, R_map, robot_pos, robot_fwd):
         """Ray-casts image pixel (u, v) into ground (z=0) in map frame."""
@@ -268,12 +280,8 @@ class LaneCostmapNode(Node):
 
         if has_corridor:
             try:
-                cam_tf = self._tf_buf.lookup_transform(
-                    'map', 'camera_link', rclpy.time.Time(),
-                    timeout=rclpy.duration.Duration(seconds=0.05))
-                rob_tf = self._tf_buf.lookup_transform(
-                    'map', 'base_link', rclpy.time.Time(),
-                    timeout=rclpy.duration.Duration(seconds=0.05))
+                cam_tf = self._lookup_tf_synced('map', 'camera_link', msg.header.stamp)
+                rob_tf = self._lookup_tf_synced('map', 'base_link', msg.header.stamp)
             except tf2_ros.TransformException:
                 return
 

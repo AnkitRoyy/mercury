@@ -60,15 +60,25 @@ def resolve_model_path(explicit_path: str = None) -> str:
 
 
 def load_segmentation_engine(model_path: str):
-    """Load road_segmentation.onnx using OpenVINO CPU, falling back to ONNX Runtime."""
+    """Load road_segmentation.onnx using OpenVINO CPU (latency-tuned), falling back to ONNX Runtime."""
     try:
         import openvino as ov
         core = ov.Core()
-        compiled = core.compile_model(core.read_model(model_path), 'CPU')
+        model = core.read_model(model_path)
+        try:
+            compiled = core.compile_model(
+                model, 'CPU',
+                {'PERFORMANCE_HINT': 'LATENCY', 'NUM_STREAMS': '1'}
+            )
+        except Exception:
+            compiled = core.compile_model(model, 'CPU')
         return compiled, compiled.output(0), 'OpenVINO-CPU'
     except Exception as ov_err:
         import onnxruntime as ort
-        sess = ort.InferenceSession(model_path, providers=['CPUExecutionProvider'])
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 2
+        opts.inter_op_num_threads = 1
+        sess = ort.InferenceSession(model_path, sess_options=opts, providers=['CPUExecutionProvider'])
         in_name = sess.get_inputs()[0].name
 
         class _OrtCompiled:
@@ -273,7 +283,7 @@ def select_ego_lane(tracks, drivable_surface, y_top: int, y_bot: int,
                 w_bot = r_tr['x_bot'] - l_tr['x_bot']
                 w_ref = r_tr['x_ref'] - l_tr['x_ref']
 
-                if w_bot < max(55.0, 0.16 * fw) or w_bot > 2.2 * fw or w_ref < max(35.0, 0.10 * fw):
+                if w_bot < max(55.0, 0.16 * fw) or w_bot > 1.35 * fw or w_ref < max(35.0, 0.10 * fw):
                     continue
                 if l_tr['x_ref'] >= mid_x + 0.15 * fw or r_tr['x_ref'] <= mid_x - 0.15 * fw:
                     continue
@@ -440,10 +450,15 @@ class NeuralLaneTracker:
                 road_ys, road_l, road_r = [], [], []
                 for y in range(y_road_bot, y_road_top, -4):
                     cols_r = np.where(drivable_surface[y, :])[0]
-                    if len(cols_r) >= 25 and (cols_r[-1] - cols_r[0]) >= 35:
-                        road_ys.append(y)
-                        road_l.append(float(cols_r[0]))
-                        road_r.append(float(cols_r[-1]))
+                    if len(cols_r) >= 25:
+                        # Take largest contiguous road span on this row so isolated off-road glare blobs don't pull edges
+                        splits = np.where(np.diff(cols_r) > 20)[0] + 1
+                        spans = np.split(cols_r, splits)
+                        main_span = max(spans, key=lambda s: int(s[-1] - s[0]))
+                        if (main_span[-1] - main_span[0]) >= 35:
+                            road_ys.append(y)
+                            road_l.append(float(main_span[0]))
+                            road_r.append(float(main_span[-1]))
                 if len(road_ys) >= self.cfg.min_lane_pts and (max(road_ys) - min(road_ys)) >= self.cfg.min_span_px:
                     poly_l, _ = fit_robust_poly(road_ys, road_l, self.cfg.poly_degree, fw)
                     poly_r, _ = fit_robust_poly(road_ys, road_r, self.cfg.poly_degree, fw)
