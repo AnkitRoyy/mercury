@@ -24,6 +24,7 @@ install(PROGRAMS
   hardware/esp32_s3_driver.py
   hardware/wheel_odom_node.py
   hardware/fake_encoders.py
+  hardware/video_cam_node.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

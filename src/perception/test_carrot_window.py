@@ -135,8 +135,6 @@ def attach_trackbars(cfg: TrackerConfig):
     cv2.namedWindow(ctrl_win, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(ctrl_win, 420, 260)
     cv2.createTrackbar("ROI Top %", ctrl_win, int(cfg.roi_top_frac * 100), 70, lambda _: None)
-    cv2.createTrackbar("LowLight Thr", ctrl_win, int(cfg.low_light_thresh), 180, lambda _: None)
-    cv2.createTrackbar("CLAHE x10", ctrl_win, int(cfg.clahe_clip_max * 10), 60, lambda _: None)
     cv2.createTrackbar("Lookahead %", ctrl_win, int(cfg.lookahead_frac * 100), 55, lambda _: None)
     cv2.createTrackbar("CurvePull %", ctrl_win, int(cfg.curve_pullback * 100), 30, lambda _: None)
     cv2.createTrackbar("EMA x100", ctrl_win, int(cfg.ema_alpha * 100), 100, lambda _: None)
@@ -146,8 +144,6 @@ def attach_trackbars(cfg: TrackerConfig):
 
 def sync_trackbars(ctrl_win: str, cfg: TrackerConfig):
     cfg.roi_top_frac = max(0.10, cv2.getTrackbarPos("ROI Top %", ctrl_win) / 100.0)
-    cfg.low_light_thresh = float(cv2.getTrackbarPos("LowLight Thr", ctrl_win))
-    cfg.clahe_clip_max = max(1.0, cv2.getTrackbarPos("CLAHE x10", ctrl_win) / 10.0)
     cfg.lookahead_frac = max(0.10, cv2.getTrackbarPos("Lookahead %", ctrl_win) / 100.0)
     cfg.curve_pullback = cv2.getTrackbarPos("CurvePull %", ctrl_win) / 100.0
     cfg.ema_alpha = max(0.05, cv2.getTrackbarPos("EMA x100", ctrl_win) / 100.0)

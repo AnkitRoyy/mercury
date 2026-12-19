@@ -119,5 +119,5 @@ def generate_launch_description():
         navsat_transform,
         slam_indoor,
         slam_gps,
-        lifecycle_manager,
+        # lifecycle_manager,  # slam_toolbox is not a lifecycle node in ROS 2 Humble
     ])

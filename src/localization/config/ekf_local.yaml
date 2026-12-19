@@ -29,9 +29,9 @@ ekf_filter_node_odom:
     # [x, y, z, roll, pitch, yaw, vx, vy, vz, vroll, vpitch, vyaw, ax, ay, az]
     odom0: /odom
     odom0_config: [false, false, false,
-                   false, false, true,    # Yaw anchored from odometry integration
-                   true,  true,  false,   # Linear velocities vx, vy
-                   false, false, true,    # Angular velocity vyaw
+                   false, false, false,   # No physical encoders: never fuse open-loop /cmd_vel yaw
+                   true,  false, false,   # Linear velocity vx only (diff-drive has no vy)
+                   false, false, false,   # Yaw rate comes from RealSense IMU gyro, not /cmd_vel
                    false, false, false]
     odom0_queue_size:   10
     odom0_differential: false
