@@ -1,12 +1,33 @@
+# Python deps for Mercury UGV (ROS 2 Humble / Ubuntu 22.04 / Python 3.10)
+# Install inside a venv created with --system-site-packages:
+#   python3 -m venv ~/mercury_venv --system-site-packages
+#   source ~/mercury_venv/bin/activate
+#   pip install -r requirements.txt
+
+# keep numpy < 2 for ROS 2 Humble cv_bridge
 numpy==1.26.4
 opencv-python==4.9.0.80
-onnx==1.21.0
-onnxruntime==1.26.0
-insightface==1.0.1
-requests==2.34.2
-PyYAML==6.0.3
-scipy==1.17.1
-scikit-image==0.26.0
-pillow==12.2.0
-tqdm==4.67.3
-networkx==3.6.1
+scipy>=1.10.1,<2.0
+scikit-image>=0.21.0
+pillow>=10.0.0
+
+# lane segmentation (road_segmentation.onnx) & face recognition
+onnx>=1.15.0
+onnxruntime>=1.17.0
+openvino>=2023.3.0
+insightface>=0.7.3
+
+# hardware, serial, telemetry, yaml, tf
+pyserial>=3.5
+psutil>=5.9.0
+PyYAML>=6.0
+transforms3d>=0.4.1
+
+# ground station comms (communication/)
+msgpack>=1.0.5
+websockets>=11.0
+
+# supporting deps
+requests>=2.31.0
+tqdm>=4.65.0
+networkx>=3.0
