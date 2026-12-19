@@ -1,13 +1,15 @@
 from launch import LaunchDescription
 from launch.actions import ExecuteProcess, TimerAction, DeclareLaunchArgument
-from launch.substitutions import LaunchConfiguration
+from launch.conditions import IfCondition
+from launch.substitutions import LaunchConfiguration, EqualsSubstitution, NotEqualsSubstitution
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 # ─── Serial Port Defaults ────────────────────────────────────────────────────
 
 LIDAR_PORT  = '/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_47bd82635cda7e44a9f4fb6e59533130-if00-port0'
-ESP32_S3_PORT = '/dev/ttyUSB1'
+ESP32_S3_PORT = '/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0'
 GPS_PORT    = '/dev/serial/by-id/usb-u-blox_AG_-_www.u-blox.com_u-blox_GNSS_receiver-if00'
 REALSENSE_SERIAL = ''
 
@@ -49,9 +51,30 @@ def generate_launch_description():
 
     video_device_arg = DeclareLaunchArgument('video_device', default_value=CAM_DEVICE)
     video_device     = LaunchConfiguration('video_device')
+    video_path_arg   = DeclareLaunchArgument(
+        'video_path',
+        default_value='',
+        description='Optional path to a recorded video file to publish on /camera/image_raw instead of usb_cam'
+    )
+    video_path       = LaunchConfiguration('video_path')
+    video_loop_arg   = DeclareLaunchArgument(
+        'video_loop',
+        default_value='true',
+        description='Loop video playback when using video_path'
+    )
+    video_loop       = LaunchConfiguration('video_loop')
+    video_fps_arg    = DeclareLaunchArgument(
+        'video_fps',
+        default_value='0.0',
+        description='Override video playback FPS when using video_path (0.0 = use source FPS)'
+    )
+    video_fps        = LaunchConfiguration('video_fps')
 
+    use_live_cam = IfCondition(EqualsSubstitution(video_path, ''))
+    use_video_cam = IfCondition(NotEqualsSubstitution(video_path, ''))
 
     pre_cam_setup = ExecuteProcess(
+        condition=use_live_cam,
         cmd=['v4l2-ctl', ['--device=', video_device]] +
             [f'--set-ctrl={c}' for c in PRE_CTRLS],
         output='screen',
@@ -66,6 +89,7 @@ def generate_launch_description():
     )
 
     usb_cam = TimerAction(
+        condition=use_live_cam,
         period=1.0,
         actions=[Node(
             package='usb_cam',
@@ -86,6 +110,7 @@ def generate_launch_description():
     )
 
     post_cam_ctrls = TimerAction(
+        condition=use_live_cam,
         period=3.0,
         actions=[ExecuteProcess(
             cmd=['v4l2-ctl', ['--device=', video_device]] +
@@ -93,6 +118,21 @@ def generate_launch_description():
             output='screen',
             name='post_cam_ctrls',
         )],
+    )
+
+    video_cam = Node(
+        condition=use_video_cam,
+        package='hardware',
+        executable='video_cam_node.py',
+        name='video_cam_node',
+        output='screen',
+        parameters=[{
+            'video_path': ParameterValue(video_path, value_type=str),
+            'loop':       ParameterValue(video_loop, value_type=bool),
+            'fps':        ParameterValue(video_fps, value_type=float),
+            'width':      CAM_WIDTH,
+            'height':     CAM_HEIGHT,
+        }],
     )
 
     lidar_serial_port_arg  = DeclareLaunchArgument('lidar_serial_port',  default_value=LIDAR_PORT)
@@ -189,10 +229,14 @@ def generate_launch_description():
 
     return LaunchDescription([
         video_device_arg,
+        video_path_arg,
+        video_loop_arg,
+        video_fps_arg,
         pre_cam_setup,
         # fake_encoders,      
         usb_cam,            
-        post_cam_ctrls,    
+        post_cam_ctrls,
+        video_cam,
         lidar_serial_port_arg, lidar,
         esp32_s3_serial_port_arg,
         publish_odom_tf_arg,

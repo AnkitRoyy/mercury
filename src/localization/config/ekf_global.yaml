@@ -28,10 +28,10 @@ ekf_filter_node_map:
     # ── Source 0: Wheel odometry (/odom) ──────────────────────────────────────
     # Linear and angular velocities (vx, vy, vyaw)
     odom0: /odom
-    odom0_config: [false, false, true,
-                   false, false, true,
-                   true,  true,  false,
-                   false, false, true,
+    odom0_config: [false, false, false,
+                   false, false, false,   # No physical encoders: never fuse open-loop /cmd_vel yaw
+                   true,  false, false,   # Linear velocity vx only
+                   false, false, false,   # Yaw rate comes from RealSense IMU gyro
                    false, false, false]
     odom0_queue_size:   10
     odom0_differential: false
@@ -40,9 +40,9 @@ ekf_filter_node_map:
     # ── Source 1: IMU (/imu from RealSense D455 BMI085) ───────────────────────
     # Angular velocity (gyro: vroll, vpitch, vyaw)
     imu0: /imu
-    imu0_config: [false, false, true,
-                  false, false, true,
-                  false, false, true,
+    imu0_config: [false, false, false,
+                  false, false, false,   # RealSense D455 outputs raw gyro/accel (orientation=0)
+                  false, false, false,
                   true,  true,  true,
                   false, false, false]
     imu0_queue_size:   10

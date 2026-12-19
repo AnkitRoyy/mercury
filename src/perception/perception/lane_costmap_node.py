@@ -32,7 +32,8 @@ from sensor_msgs.msg import Image
 from perception.lane_tracker_core import (
     NeuralLaneTracker,
     TrackerConfig,
-    build_roi_profiles,
+    _extract_ego_road_roi,
+    _extract_marking_tracks,
     compute_pinhole_intrinsics,
     load_segmentation_engine,
     resolve_model_path,
@@ -74,7 +75,7 @@ class LaneCostmapNode(Node):
         self.declare_parameter('roi_top_frac',    0.35)
 
         # Projection safety gates
-        self.declare_parameter('max_proj_m',      6.0)
+        self.declare_parameter('max_proj_m',     10.0)
         self.declare_parameter('min_proj_m',      0.3)
         self.declare_parameter('forward_only',    True)
 
@@ -125,7 +126,7 @@ class LaneCostmapNode(Node):
 
         self._grid         = np.full(self._grid_w * self._grid_h, -1, dtype=np.int8)
         self._lethal_stamp = np.zeros(self._grid_w * self._grid_h, dtype=np.float64)
-        self._decay_sec    = 4.0     # Short decay clears skewed turn walls rapidly while active views refresh
+        self._decay_sec    = 1.0     # Fast decay clears stale/skewed lane walls quickly while active views refresh
         self._frame_count  = 0
 
         # ── Initialize Shared Neural Tracker ─────────────────────────────────
@@ -197,8 +198,8 @@ class LaneCostmapNode(Node):
             target_frame, source_frame, rclpy.time.Time(),
             timeout=rclpy.duration.Duration(seconds=0.05))
 
-    def _project(self, u, v, cam_pos, R_map, robot_pos, robot_fwd):
-        """Ray-casts image pixel (u, v) into ground (z=0) in map frame."""
+    def _project_ground(self, u, v, cam_pos, R_map, robot_pos, robot_fwd):
+        """Ray-casts image pixel (u, v) into ground (wx, wy) in map frame."""
         ray_opt = np.array([(u - self._cx) / self._fx,
                             (v - self._cy) / self._fy,
                             1.0], dtype=np.float64)
@@ -221,12 +222,74 @@ class LaneCostmapNode(Node):
             if robot_fwd[0] * (wx - robot_pos[0]) + \
                robot_fwd[1] * (wy - robot_pos[1]) < 0.0:
                 return None
+        return float(wx), float(wy)
 
+    def _world_to_cell(self, wx: float, wy: float):
         col = int((wx - self._origin_x) / self._res)
         row = int((wy - self._origin_y) / self._res)
         if not (0 <= col < self._grid_w and 0 <= row < self._grid_h):
             return None
         return col, row
+
+    def _project(self, u, v, cam_pos, R_map, robot_pos, robot_fwd):
+        """Ray-casts image pixel (u, v) into grid (col, row) in map frame."""
+        pt = self._project_ground(u, v, cam_pos, R_map, robot_pos, robot_fwd)
+        if pt is None:
+            return None
+        return self._world_to_cell(pt[0], pt[1])
+
+    def _mark_world(self, wx: float, wy: float, value: int):
+        cell = self._world_to_cell(wx, wy)
+        if cell:
+            self._mark(cell[0], cell[1], value)
+
+    def _clear_robot_footprint(self, robot_pos: np.ndarray, radius_m: float = 0.80):
+        """Clear lethal lane cells inside the robot's padded footprint so planner starts cleanly."""
+        center = self._world_to_cell(float(robot_pos[0]), float(robot_pos[1]))
+        if center is None:
+            return
+        cx, cy = center
+        r_cells = int(math.ceil(radius_m / self._res))
+        r_sq = radius_m * radius_m
+        for row in range(max(0, cy - r_cells), min(self._grid_h, cy + r_cells + 1)):
+            wy = self._origin_y + (row + 0.5) * self._res
+            dy = wy - float(robot_pos[1])
+            for col in range(max(0, cx - r_cells), min(self._grid_w, cx + r_cells + 1)):
+                wx = self._origin_x + (col + 0.5) * self._res
+                dx = wx - float(robot_pos[0])
+                if dx * dx + dy * dy <= r_sq:
+                    idx = row * self._grid_w + col
+                    if self._grid[idx] == 100:
+                        self._grid[idx] = np.int8(-1)
+                        self._lethal_stamp[idx] = 0.0
+
+    def _extend_wall_to_robot(self, pts: list, robot_pos: np.ndarray,
+                              robot_fwd: np.ndarray, robot_left: np.ndarray, side_sign: float):
+        """Extend nearest visible lane wall parallel back to 0.80m ahead of robot."""
+        if not pts:
+            return
+        best = None
+        best_fwd = 1e9
+        for wx, wy in pts:
+            dx = wx - robot_pos[0]
+            dy = wy - robot_pos[1]
+            fwd = dx * robot_fwd[0] + dy * robot_fwd[1]
+            if 0.3 <= fwd < best_fwd:
+                lat = dx * robot_left[0] + dy * robot_left[1]
+                if lat * side_sign >= 0.80:
+                    best_fwd = fwd
+                    best = lat
+        if best is None or best_fwd <= 0.80:
+            return
+
+        fwd_d = 0.80
+        while fwd_d < best_fwd:
+            for lat_off in (0.0, 0.10, 0.20):
+                lat_val = best + side_sign * lat_off
+                wx = robot_pos[0] + fwd_d * robot_fwd[0] + lat_val * robot_left[0]
+                wy = robot_pos[1] + fwd_d * robot_fwd[1] + lat_val * robot_left[1]
+                self._mark_world(wx, wy, 100)
+            fwd_d += self._res
 
     def _mark(self, col, row, value):
         idx = row * self._grid_w + col
@@ -254,17 +317,11 @@ class LaneCostmapNode(Node):
             self._img_w, self._img_h = fw, fh
             self._fx, self._fy, self._cx, self._cy = compute_pinhole_intrinsics(fw, fh, self._hfov)
         roi_y = res['roi_y']
-        roi_h = max(1, fh - roi_y)
-        drivable_mask = res['corridor_mask']
-        has_corridor = res['mode'] != 'NO_ROAD' and res['poly_l'] is not None and res['poly_r'] is not None
-
-        if has_corridor:
-            left_profile, right_profile, _ = build_roi_profiles(
-                res['poly_l'], res['poly_r'], roi_y, roi_h, fw, res['y_eval_bot']
-            )
-        else:
-            left_profile = np.zeros(roi_h, dtype=np.float32)
-            right_profile = np.zeros(roi_h, dtype=np.float32)
+        roi_h = max(1, len(res['left_profile']))
+        left_profile = res['left_profile']
+        right_profile = res['right_profile']
+        valid_rows = res['valid_rows']
+        has_corridor = res['mode'] != 'NO_ROAD' and np.any(valid_rows)
 
         # Publish shared masks so lane_bev_carrot & lane_detection avoid duplicate inference
         try:
@@ -292,48 +349,132 @@ class LaneCostmapNode(Node):
             rt = rob_tf.transform.translation
             robot_pos = np.array([rt.x, rt.y], dtype=np.float64)
             R_rob     = _quat_to_rot(rob_tf.transform.rotation)
-            robot_fwd = (R_rob @ np.array([1.0, 0.0, 0.0]))[:2]
+            fwd_xy = (R_rob @ np.array([1.0, 0.0, 0.0]))[:2]
+            fwd_norm = max(1e-6, float(math.hypot(fwd_xy[0], fwd_xy[1])))
+            robot_fwd = fwd_xy / fwd_norm
+            robot_left = np.array([-robot_fwd[1], robot_fwd[0]], dtype=np.float64)
 
             step = max(1, roi_h // max(1, self._sample_rows))
             roi_sample_start = min(roi_h - 1, max(0, res['y_eval_top'] - roi_y))
             roi_sample_end = min(roi_h, max(roi_sample_start + 1, res['y_eval_bot'] - roi_y))
 
+            left_pts = []
+            right_pts = []
             for y_roi in range(roi_sample_start, roi_sample_end, step):
+                if not valid_rows[y_roi]:
+                    continue
                 y_full = float(y_roi + roi_y)
                 lx = float(left_profile[y_roi])
                 rx = float(right_profile[y_roi])
 
-                for du in range(0, self._lethal_px * 2, 4):
-                    cell = self._project(lx - du, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
-                    if cell:
-                        self._mark(cell[0], cell[1], 100)
+                # Skip off-screen clamped image borders so FOV edges don't project a fake V-cone.
+                if lx > 2.0:
+                    for du in range(0, max(4, self._lethal_px // 2), 4):
+                        pt = self._project_ground(lx - du, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
+                        if pt:
+                            self._mark_world(pt[0], pt[1], 100)
+                            if du == 0:
+                                left_pts.append(pt)
 
-                for du in range(0, self._lethal_px * 2, 4):
-                    cell = self._project(rx + du, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
-                    if cell:
-                        self._mark(cell[0], cell[1], 100)
+                if rx < float(fw - 3):
+                    for du in range(0, max(4, self._lethal_px // 2), 4):
+                        pt = self._project_ground(rx + du, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
+                        if pt:
+                            self._mark_world(pt[0], pt[1], 100)
+                            if du == 0:
+                                right_pts.append(pt)
 
-                inner_lx = lx + self._lethal_px
-                inner_rx = rx - self._lethal_px
-                if inner_rx > inner_lx:
-                    for u in np.arange(inner_lx, inner_rx, 8.0):
-                        cell = self._project(u, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
-                        if cell:
-                            self._mark(cell[0], cell[1], 0)
+            self._extend_wall_to_robot(left_pts, robot_pos, robot_fwd, robot_left, side_sign=1.0)
+            self._extend_wall_to_robot(right_pts, robot_pos, robot_fwd, robot_left, side_sign=-1.0)
+            self._clear_robot_footprint(robot_pos)
+            single_tracks = []
+            mode_label = res['mode']
+        else:
+            # Fallback: still mark visible single lane wall(s) so Nav2 doesn't cross outside.
+            single_tracks = []
+            mode_label = res['mode']
+            roi_bot = res.get('roi_bot', fh - 1)
+            roi_h_eval = max(1, roi_bot - roi_y + 1)
+            ego_road_roi = _extract_ego_road_roi(res['drivable_surface'][roi_y:roi_bot + 1, :])
+            if np.any(ego_road_roi):
+                road_dil = cv2.dilate(ego_road_roi, np.ones((5, 11), np.uint8)) > 0
+                is_mark_roi = res['is_mark'][roi_y:roi_bot + 1, :] & road_dil
+                single_tracks = _extract_marking_tracks(is_mark_roi, fw, roi_h_eval)
 
-        debug_vis = res['enhanced'].copy()
+            if single_tracks:
+                try:
+                    cam_tf = self._lookup_tf_synced('map', 'camera_link', msg.header.stamp)
+                    rob_tf = self._lookup_tf_synced('map', 'base_link', msg.header.stamp)
+                except tf2_ros.TransformException:
+                    return
+
+                t = cam_tf.transform.translation
+                cam_pos = np.array([t.x, t.y, t.z], dtype=np.float64)
+                R_cam = _quat_to_rot(cam_tf.transform.rotation)
+
+                rt = rob_tf.transform.translation
+                robot_pos = np.array([rt.x, rt.y], dtype=np.float64)
+                R_rob = _quat_to_rot(rob_tf.transform.rotation)
+                fwd_xy = (R_rob @ np.array([1.0, 0.0, 0.0]))[:2]
+                fwd_norm = max(1e-6, float(math.hypot(fwd_xy[0], fwd_xy[1])))
+                robot_fwd = fwd_xy / fwd_norm
+                robot_left = np.array([-robot_fwd[1], robot_fwd[0]], dtype=np.float64)
+
+                left_pts = []
+                right_pts = []
+                for tr in single_tracks:
+                    is_left = tr['x_bot'] < 0.5 * fw
+                    step = max(1, len(tr['ys']) // max(1, self._sample_rows))
+                    for idx_t in range(0, len(tr['ys']), step):
+                        y_full = float(tr['ys'][idx_t] + roi_y)
+                        if is_left:
+                            x_edge = float(tr['x_maxs'][idx_t])
+                            if x_edge <= 2.0:
+                                continue
+                            for du in range(0, max(4, self._lethal_px // 2), 4):
+                                pt = self._project_ground(x_edge - du, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
+                                if pt:
+                                    self._mark_world(pt[0], pt[1], 100)
+                                    if du == 0:
+                                        left_pts.append(pt)
+                        else:
+                            x_edge = float(tr['x_mins'][idx_t])
+                            if x_edge >= float(fw - 3):
+                                continue
+                            for du in range(0, max(4, self._lethal_px // 2), 4):
+                                pt = self._project_ground(x_edge + du, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
+                                if pt:
+                                    self._mark_world(pt[0], pt[1], 100)
+                                    if du == 0:
+                                        right_pts.append(pt)
+
+                self._extend_wall_to_robot(left_pts, robot_pos, robot_fwd, robot_left, side_sign=1.0)
+                self._extend_wall_to_robot(right_pts, robot_pos, robot_fwd, robot_left, side_sign=-1.0)
+                self._clear_robot_footprint(robot_pos)
+                mode_label = 'SINGLE_LANE'
+
+        debug_vis = frame.copy()
         if has_corridor:
-            green_overlay = np.zeros_like(debug_vis)
-            green_overlay[drivable_mask > 0] = [0, 180, 0]
-            debug_vis = cv2.addWeighted(debug_vis, 0.8, green_overlay, 0.4, 0)
-            debug_vis[res['is_mark']] = [0, 255, 255]
+            corridor_mask = res['corridor_mask'] > 0
+            if np.any(corridor_mask):
+                green_overlay = np.zeros_like(debug_vis)
+                green_overlay[corridor_mask] = (0, 200, 0)
+                blended = cv2.addWeighted(debug_vis, 0.65, green_overlay, 0.35, 0)
+                debug_vis[corridor_mask] = blended[corridor_mask]
+            debug_vis[res['is_mark']] = (255, 255, 0)
 
             if len(res['pts_l']) >= 2:
-                cv2.polylines(debug_vis, [np.array(res['pts_l'], dtype=np.int32)], False, (255, 0, 0), 2)
+                cv2.polylines(debug_vis, [np.array(res['pts_l'], dtype=np.int32)], False, (255, 255, 0), 2, cv2.LINE_AA)
             if len(res['pts_r']) >= 2:
-                cv2.polylines(debug_vis, [np.array(res['pts_r'], dtype=np.int32)], False, (0, 0, 255), 2)
+                cv2.polylines(debug_vis, [np.array(res['pts_r'], dtype=np.int32)], False, (255, 255, 0), 2, cv2.LINE_AA)
+        elif single_tracks:
+            debug_vis[res['is_mark']] = (255, 255, 0)
+            for tr in single_tracks:
+                pts_tr = [(int(round(x)), int(round(y + roi_y))) for x, y in zip(tr['x_mids'], tr['ys'])]
+                if len(pts_tr) >= 2:
+                    cv2.polylines(debug_vis, [np.array(pts_tr, dtype=np.int32)], False, (0, 165, 255), 2, cv2.LINE_AA)
 
-        cv2.putText(debug_vis, f'LaneCostmap ({res["mode"]}) | {self._nn_backend}',
+        cv2.putText(debug_vis, f'LaneCostmap ({mode_label}) | {self._nn_backend}',
                     (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
 
         try:
@@ -344,7 +485,17 @@ class LaneCostmapNode(Node):
             pass
 
     def _publish_costmap(self):
-        """Publishes persistent road costmap with safe decay."""
+        """Publishes persistent road costmap with safe decay and robot-footprint clearing."""
+        try:
+            rob_tf = self._tf_buf.lookup_transform(
+                'map', 'base_link', rclpy.time.Time(),
+                timeout=rclpy.duration.Duration(seconds=0.05))
+            rt = rob_tf.transform.translation
+            self._clear_robot_footprint(
+                np.array([rt.x, rt.y], dtype=np.float64), radius_m=0.80)
+        except tf2_ros.TransformException:
+            pass
+
         now = self.get_clock().now().nanoseconds / 1e9
         expired = (
             (self._grid == 100) &

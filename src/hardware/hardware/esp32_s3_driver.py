@@ -52,7 +52,7 @@ class ESP32S3RpmNode(Node):
         self.declare_parameter('wheel_radius', 0.16)
         self.declare_parameter('wheel_separation', 0.54)
         self.declare_parameter('max_wheel_rpm', 240.0)
-        self.declare_parameter('max_angular_vel', 0.4)
+        self.declare_parameter('max_angular_vel', 0.25)
         self.declare_parameter('serial_port', '/dev/ttyACM0')
         self.declare_parameter('serial_baud', 115200)
         self.declare_parameter('enable_serial', True)
@@ -248,7 +248,8 @@ def main():
         rclpy.spin(node)
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':

@@ -16,6 +16,12 @@ def generate_launch_description():
     params = os.path.join(pkg_planning, 'config', 'nav2_params.yaml')
     global_costmap = os.path.join(pkg_planning, 'config', 'global_costmap.yaml')
     local_costmap = os.path.join(pkg_planning, 'config', 'local_costmap.yaml')
+    nav_to_pose_bt_xml = os.path.join(
+        pkg_planning, 'config', 'navigate_to_pose_no_recovery.xml'
+    )
+    nav_through_poses_bt_xml = os.path.join(
+        pkg_planning, 'config', 'navigate_through_poses_no_recovery.xml'
+    )
     configured_params = ParameterFile(
         RewrittenYaml(
             source_file=params,
@@ -61,7 +67,16 @@ def generate_launch_description():
         package='nav2_bt_navigator',
         executable='bt_navigator',
         name='bt_navigator',
-        parameters=[configured_params],
+        # Override default Nav2 BT XMLs to disable all recovery behaviors
+        # (no ClearEntireCostmap, Spin, Wait, or BackUp). Remove this dict
+        # to re-enable Nav2's default recovery system.
+        parameters=[
+            configured_params,
+            {
+                'default_nav_to_pose_bt_xml': nav_to_pose_bt_xml,
+                'default_nav_through_poses_bt_xml': nav_through_poses_bt_xml,
+            },
+        ],
         output='screen'
     )
 

@@ -51,7 +51,7 @@ def _render_3panel(frame: np.ndarray, res: dict, panel_w=480, panel_h=360) -> np
     p2 = cv2.resize(class_map, (panel_w, panel_h))
     p3 = cv2.resize(vis, (panel_w, panel_h))
 
-    cv2.putText(p1, f"1. Input (Luma={res['luma']:.0f}, +{res['boost']:.2f})",
+    cv2.putText(p1, f"1. Input (Luma={res['luma']:.0f})",
                 (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (255, 255, 255), 2)
     cv2.putText(p2, "2. Neural Classes (Road / Mark / Curb)",
                 (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (255, 255, 255), 2)

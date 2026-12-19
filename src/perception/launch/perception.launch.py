@@ -3,6 +3,7 @@ from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -14,8 +15,13 @@ def generate_launch_description():
         'enable_lane_detection', default_value='false',
         description='Optional legacy /lane_center_error node (disabled by default to save CPU)'
     )
+    camera_hfov_arg = DeclareLaunchArgument(
+        'camera_hfov', default_value='1.047',
+        description='Camera horizontal FOV in radians'
+    )
     use_sim_time = LaunchConfiguration('use_sim_time')
     enable_lane_detection = LaunchConfiguration('enable_lane_detection')
+    camera_hfov = LaunchConfiguration('camera_hfov')
 
     lane_detection_node = Node(
         condition=IfCondition(enable_lane_detection),
@@ -68,7 +74,7 @@ def generate_launch_description():
             'map_origin_y':  -75.0,
 
             # Camera
-            'camera_hfov':   1.047,
+            'camera_hfov':   ParameterValue(camera_hfov, value_type=float),
             'image_width':   640,
             'image_height':  480,
             'roi_top_frac':  0.35,
@@ -76,7 +82,7 @@ def generate_launch_description():
             # Detection
             'white_v_min':   170,
             'white_s_max':   60,
-            'sample_rows':   8,
+            'sample_rows':   30,
 
             # ── Pothole filter (minAreaRect aspect only) ─────────────────
             # blob_min_aspect is the ONLY shape filter used.
@@ -100,7 +106,7 @@ def generate_launch_description():
             'free_pixels_inside':      32,
 
             # Performance
-            'publish_rate':     5.0,
+            'publish_rate':     2.0,
             'process_every_n':  2,
 
             'blob_max_circularity' : 0.35,  
@@ -120,7 +126,7 @@ def generate_launch_description():
             'map_origin_x':         -75.0,
             'map_origin_y':         -75.0,
             # Camera
-            'camera_hfov':           1.047,
+            'camera_hfov':           ParameterValue(camera_hfov, value_type=float),
             'image_width':           640,
             'image_height':          480,
             'roi_top_frac':          0.35,
@@ -148,7 +154,8 @@ def generate_launch_description():
     return LaunchDescription([
         use_sim_time_arg,
         enable_lane_detection_arg,
+        camera_hfov_arg,
         lane_detection_node,
         lane_costmap,
-        pothole_costmap, 
+        # pothole_costmap,  # Disabled 
     ])

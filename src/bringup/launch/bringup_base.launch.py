@@ -4,6 +4,7 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch_ros.substitutions import FindPackageShare
 from launch.substitutions import PathJoinSubstitution, LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -25,8 +26,15 @@ def generate_launch_description():
         description='Localization launch file to include'
     )
 
+    declare_camera_hfov_arg = DeclareLaunchArgument(
+        'camera_hfov',
+        default_value='1.047',
+        description='Camera horizontal FOV in radians'
+    )
+
     use_sim_time = LaunchConfiguration('use_sim_time')
     localization_launch = LaunchConfiguration('localization_launch')
+    camera_hfov = LaunchConfiguration('camera_hfov')
 
     description = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
@@ -72,7 +80,10 @@ def generate_launch_description():
                 'perception.launch.py'
             ])
         ),
-        launch_arguments={'use_sim_time': use_sim_time}.items()
+        launch_arguments={
+            'use_sim_time': use_sim_time,
+            'camera_hfov':  camera_hfov,
+        }.items()
     )
 
     lane_bev_carrot_node = Node(
@@ -87,14 +98,15 @@ def generate_launch_description():
             'publish_rate':          8.0,
             'allow_standalone_nn':   False,
             'mask_stale_sec':        1.5,
-            'camera_hfov':           1.047,
+            'camera_hfov':           ParameterValue(camera_hfov, value_type=float),
             'image_width':           640,
             'image_height':          480,
             'min_proj_m':            0.3,
             'max_proj_m':            5.0,
             'max_carrot_dist_m':     3.5,
             'safe_cost_max':         50,
-            'safety_radius':         0.45,
+            'obstacle_min_range':    0.50,
+            'safety_radius':         0.55,
             'show_window':           True,
             'show_debug':            True,
             'publish_without_goal':  False,
@@ -118,6 +130,7 @@ def generate_launch_description():
         declare_xacro_file_arg,
         declare_use_sim_time_arg,
         declare_localization_launch_arg,
+        declare_camera_hfov_arg,
         description,
         localization,
         planning,

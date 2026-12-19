@@ -21,7 +21,7 @@ Features:
 
 from collections import deque
 from std_msgs.msg import Bool
-import math, json, os
+import ctypes, math, json, os, subprocess
 import numpy as np
 import cv2
 import rclpy, rclpy.duration, rclpy.time, rclpy.qos
@@ -36,7 +36,6 @@ import tf_transformations
 from perception.lane_tracker_core import (
     NeuralLaneTracker,
     TrackerConfig,
-    build_roi_profiles,
     compute_pinhole_intrinsics,
     load_segmentation_engine,
     resolve_model_path,
@@ -58,6 +57,70 @@ def _qrot(q):
         [2*(qx*qy + qz*qw),     1 - 2*(qx*qx + qz*qz), 2*(qy*qz - qx*qw)],
         [2*(qx*qz - qy*qw),     2*(qy*qz + qx*qw),     1 - 2*(qx*qx + qy*qy)],
     ], dtype=np.float64)
+
+
+def _pin_x11_window_topmost(title: str):
+    """Pin an OpenCV X11 window above other windows via _NET_WM_STATE_ABOVE."""
+    if not os.environ.get('DISPLAY'):
+        return
+    try:
+        res = subprocess.run(['xwininfo', '-name', title], capture_output=True, text=True, timeout=1.0)
+        wid = None
+        for line in res.stdout.splitlines():
+            if 'Window id:' in line:
+                wid = int(line.split()[3], 16)
+                break
+        if wid is None:
+            return
+
+        x11 = ctypes.CDLL('libX11.so.6')
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        x11.XInternAtom.restype = ctypes.c_ulong
+        x11.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+        x11.XFlush.argtypes = [ctypes.c_void_p]
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+        dpy = x11.XOpenDisplay(None)
+        if not dpy:
+            return
+        try:
+            root = x11.XDefaultRootWindow(dpy)
+            wm_state = x11.XInternAtom(dpy, b'_NET_WM_STATE', False)
+            above = x11.XInternAtom(dpy, b'_NET_WM_STATE_ABOVE', False)
+
+            class _XClientMessageEvent(ctypes.Structure):
+                _fields_ = [
+                    ('type', ctypes.c_int),
+                    ('serial', ctypes.c_ulong),
+                    ('send_event', ctypes.c_int),
+                    ('display', ctypes.c_void_p),
+                    ('window', ctypes.c_ulong),
+                    ('message_type', ctypes.c_ulong),
+                    ('format', ctypes.c_int),
+                    ('data', ctypes.c_long * 5),
+                ]
+
+            ev = _XClientMessageEvent()
+            ev.type = 33  # ClientMessage
+            ev.display = dpy
+            ev.window = wid
+            ev.message_type = wm_state
+            ev.format = 32
+            ev.data[0] = 1  # _NET_WM_STATE_ADD
+            ev.data[1] = above
+            ev.data[2] = 0
+            ev.data[3] = 1
+            ev.data[4] = 0
+            x11.XSendEvent(dpy, root, False, (1 << 20) | (1 << 19), ctypes.byref(ev))
+            x11.XFlush(dpy)
+        finally:
+            x11.XCloseDisplay(dpy)
+    except Exception:
+        pass
 
 
 class LaneBevCarrotNode(Node):
@@ -82,8 +145,9 @@ class LaneBevCarrotNode(Node):
         self.declare_parameter('white_s_max',            60)
         self.declare_parameter('safe_cost_max',          50)
         self.declare_parameter('min_clear_m',            0.70)
-        self.declare_parameter('obstacle_min_range',     0.45)
+        self.declare_parameter('obstacle_min_range',     0.50)
         self.declare_parameter('safety_radius',          0.45)
+        self.declare_parameter('max_carrot_heading_deg', 18.0)
         self.declare_parameter('show_window',            True)
         self.declare_parameter('show_debug',             True)
         self.declare_parameter('window_name',            'Mercury UGV - Lane Carrot Tracking')
@@ -113,6 +177,7 @@ class LaneBevCarrotNode(Node):
         self._min_clear_m         = float(p('min_clear_m'))
         self._obs_min_range       = float(p('obstacle_min_range'))
         self._safety_r            = float(p('safety_radius'))
+        self._max_carrot_heading_rad = math.radians(max(5.0, float(p('max_carrot_heading_deg'))))
         self._show_window         = bool(p('show_window'))
         self._show_debug          = bool(p('show_debug'))
         self._win_name            = str(p('window_name'))
@@ -142,6 +207,7 @@ class LaneBevCarrotNode(Node):
         self._last_sem_stamp      = 0.0
         self._last_sem_header_stamp = None
         self._last_enhanced_frame = None
+        self._last_pred_classes   = None
         self._last_is_mark        = None
         self._last_curvature      = 0.0
         self._last_luma           = 0.0
@@ -445,7 +511,7 @@ class LaneBevCarrotNode(Node):
         c, s = math.cos(yaw), math.sin(yaw)
         fwd = dx * c + dy * s
         lat = -dx * s + dy * c
-        return bool(np.any((fwd > -0.15) & (fwd < max_fwd) & (np.abs(lat) < half_w)))
+        return bool(np.any((fwd > 0.50) & (fwd < max_fwd) & (np.abs(lat) < half_w)))
 
     def _stabilize_carrot(self, carrot: tuple, max_step_m: float = 0.45, alpha: float = 0.40) -> tuple:
         """Clamp single-frame projection spikes and smooth lane-following carrot in map frame."""
@@ -504,21 +570,22 @@ class LaneBevCarrotNode(Node):
             frame, pred_classes=pred_classes, road_mask_only=road_mask_only
         )
         self._last_enhanced_frame = res['enhanced']
+        self._last_pred_classes = res['pred']
         self._last_is_mark = res['is_mark']
         self._last_curvature = res['curvature']
         self._last_luma = res['luma']
         self._last_boost = res['boost']
 
         detection_mode = res['mode']
-        if detection_mode == "NO_ROAD" or res['poly_l'] is None or res['poly_r'] is None:
+        if detection_mode == "NO_ROAD" or not np.any(res['valid_rows']):
             drivable_corridor = np.zeros((fh, fw), dtype=np.uint8)
             self._last_pts_l = None
             self._last_pts_r = None
             return None, None, None, drivable_corridor, [], roi_y, roi_h, "NO_ROAD"
 
-        left_profile, right_profile, mid_profile = build_roi_profiles(
-            res['poly_l'], res['poly_r'], roi_y, roi_h, fw, res['y_eval_bot'], res['y_eval_top']
-        )
+        left_profile = res['left_profile']
+        right_profile = res['right_profile']
+        mid_profile = res['mid_profile']
         drivable_corridor = res['corridor_mask']
         self._last_pts_l = res['pts_l']
         self._last_pts_r = res['pts_r']
@@ -548,6 +615,62 @@ class LaneBevCarrotNode(Node):
             return None
         return float(wx), float(wy)
 
+    @staticmethod
+    def _px_in_drive_zone(cam_px, drivable_corridor: np.ndarray) -> bool:
+        if cam_px is None or drivable_corridor is None:
+            return False
+        fh, fw = drivable_corridor.shape[:2]
+        u, v = int(round(cam_px[0])), int(round(cam_px[1]))
+        return 0 <= u < fw and 0 <= v < fh and int(drivable_corridor[v, u]) > 0
+
+    def _pt_in_drive_zone(self, wx: float, wy: float, cam_pos: np.ndarray,
+                          R_cam: np.ndarray, drivable_corridor: np.ndarray):
+        cam_px = self._map_to_cam_px(wx, wy, cam_pos, R_cam)
+        if self._px_in_drive_zone(cam_px, drivable_corridor):
+            return cam_px
+        return None
+
+    def _limit_carrot_heading(self, carrot: tuple, fallback_px: tuple,
+                              rx_map: float, ry_map: float, yaw: float,
+                              cam_pos: np.ndarray, R_cam: np.ndarray,
+                              drivable_corridor: np.ndarray):
+        """Blend off-center midpoint carrots toward robot heading to avoid sharp turns."""
+        if carrot is None:
+            return None, fallback_px
+        dx = float(carrot[0]) - rx_map
+        dy = float(carrot[1]) - ry_map
+        c, s = math.cos(yaw), math.sin(yaw)
+        fwd = dx * c + dy * s
+        lat = -dx * s + dy * c
+        if fwd <= 0.25:
+            return carrot, fallback_px
+
+        max_lat = fwd * math.tan(self._max_carrot_heading_rad)
+        if abs(lat) <= max_lat:
+            return carrot, fallback_px
+
+        clamped_lat = math.copysign(max_lat, lat)
+        cx = rx_map + fwd * c - clamped_lat * s
+        cy = ry_map + fwd * s + clamped_lat * c
+        if not self._is_safe(cx, cy) or not self._is_path_hazard_free(rx_map, ry_map, cx, cy):
+            return carrot, fallback_px
+        cam_px = self._pt_in_drive_zone(cx, cy, cam_pos, R_cam, drivable_corridor)
+        if cam_px is None:
+            return carrot, fallback_px
+        return (cx, cy), cam_px
+
+    def _stabilize_in_drive_zone(self, raw_carrot: tuple, fallback_px: tuple,
+                                 cam_pos: np.ndarray, R_cam: np.ndarray,
+                                 drivable_corridor: np.ndarray):
+        stab_carrot = self._stabilize_carrot(raw_carrot)
+        stab_px = self._pt_in_drive_zone(
+            stab_carrot[0], stab_carrot[1], cam_pos, R_cam, drivable_corridor
+        )
+        if stab_px is not None:
+            return stab_carrot, stab_px
+        self._smooth_carrot_xy = (float(raw_carrot[0]), float(raw_carrot[1]))
+        return raw_carrot, fallback_px
+
     def _map_to_cam_px(self, wx: float, wy: float, cam_pos: np.ndarray, R_cam: np.ndarray) -> tuple | None:
         """Projects ground map point (wx, wy, 0) into camera pixel (u, v)."""
         dp_map = np.array([wx - cam_pos[0], wy - cam_pos[1], -cam_pos[2]], dtype=np.float64)
@@ -570,22 +693,27 @@ class LaneBevCarrotNode(Node):
         vis = (self._last_enhanced_frame if self._last_enhanced_frame is not None else frame).copy()
         fh, fw = vis.shape[:2]
 
-        # 1. Overlay Drivable Corridor in Green (Strictly Between White Lanes or Road Boundaries)
+        # 1. Blended Green Corridor Strictly Between the Two Lanes + Neural Lane Markings
         if drivable_corridor is not None and "NO ROAD" not in mode:
-            green = np.zeros_like(vis)
-            green[drivable_corridor > 0] = (0, 220, 0)
-            vis = cv2.addWeighted(vis, 0.70, green, 0.35, 0)
-            if "LANE" in mode and self._last_is_mark is not None and self._last_is_mark.shape[:2] == (fh, fw):
+            c_mask = drivable_corridor > 0
+            if np.any(c_mask):
+                green = np.zeros_like(vis)
+                green[c_mask] = (0, 220, 0)
+                blended = cv2.addWeighted(vis, 0.65, green, 0.35, 0)
+                vis[c_mask] = blended[c_mask]
+            if self._last_is_mark is not None and self._last_is_mark.shape[:2] == (fh, fw):
                 vis[self._last_is_mark] = (255, 255, 0)
 
-        # 2. Draw Left and Right Boundaries (Cyan) strictly within evaluated road span
+        # 2. Draw Left and Right Lane Boundaries (Cyan)
         if "NO ROAD" not in mode:
             if self._last_pts_l and self._last_pts_r:
                 l_pts = self._last_pts_l
                 r_pts = self._last_pts_r
             elif left_profile is not None and right_profile is not None:
-                l_pts = [(int(np.clip(left_profile[y], 0, fw - 1)), y + roi_y) for y in range(0, roi_h, 4)]
-                r_pts = [(int(np.clip(right_profile[y], 0, fw - 1)), y + roi_y) for y in range(0, roi_h, 4)]
+                l_pts = [(int(np.clip(left_profile[y], 0, fw - 1)), y + roi_y)
+                         for y in range(0, roi_h, 4) if right_profile[y] > left_profile[y] + 10]
+                r_pts = [(int(np.clip(right_profile[y], 0, fw - 1)), y + roi_y)
+                         for y in range(0, roi_h, 4) if right_profile[y] > left_profile[y] + 10]
             else:
                 l_pts, r_pts = [], []
             if len(l_pts) >= 2:
@@ -620,7 +748,14 @@ class LaneBevCarrotNode(Node):
                 cv2.line(vis, (tx, ty - 30), (tx, ty + 30), (0, 0, 255), 2, cv2.LINE_AA)
 
                 c_lbl = f"({carrot[0]:.2f}, {carrot[1]:.2f})" if carrot else ""
-                suffix = "[DIRECT PATH]" if "DIRECT" in mode else "[ROAD MIDPOINT]"
+                if "NAV2" in mode or "HOLD" in mode or "FALLBACK" in mode:
+                    suffix = "[NAV2 GOAL]"
+                elif "AVOID_OBSTACLE" in mode:
+                    suffix = "[LANE AVOID]"
+                elif "PROXIMITY" in mode:
+                    suffix = "[FINAL GOAL]"
+                else:
+                    suffix = "[ROAD MIDPOINT]"
                 tag = f"CARROT TARGET {c_lbl}{dist_str} {suffix}"
                 (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 2)
                 bx0 = max(10, min(fw - tw - 20, tx + 18))
@@ -634,6 +769,21 @@ class LaneBevCarrotNode(Node):
                 cv2.putText(vis, f"^ CARROT AHEAD {c_lbl}{dist_str} ^",
                             (max(20, arrow_x - 130), 40), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2)
 
+        # 4b. Draw Last Published Nav2 Goal (actual /goal_pose sent to Nav2)
+        if self._last_pub_carrot is not None and cam_pos is not None and R_cam is not None:
+            pub_px = self._map_to_cam_px(self._last_pub_carrot[0], self._last_pub_carrot[1], cam_pos, R_cam)
+            if pub_px is not None:
+                px, py = pub_px
+                if 0 <= px < fw and 0 <= py < fh:
+                    cv2.circle(vis, (px, py), 9, (255, 0, 255), 2, cv2.LINE_AA)
+                    cv2.circle(vis, (px, py), 3, (255, 255, 255), -1, cv2.LINE_AA)
+                    cv2.putText(
+                        vis,
+                        f"PUB ({self._last_pub_carrot[0]:.2f}, {self._last_pub_carrot[1]:.2f})",
+                        (max(8, min(fw - 140, px + 12)), max(16, min(fh - 8, py + 18))),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 0, 255), 1, cv2.LINE_AA
+                    )
+
         # 5. Top-Right Picture-in-Picture (PiP) BEV Top-Down Schematic
         pip_w, pip_h = 220, 110
         bev_pip = np.zeros((pip_h, pip_w, 3), dtype=np.uint8)
@@ -644,6 +794,8 @@ class LaneBevCarrotNode(Node):
             pts_right_pip = []
             pts_mid_pip = []
             for y in range(0, roi_h, 4):
+                if right_profile[y] <= left_profile[y] + 10:
+                    continue
                 py_pip = int(np.clip(y * scale_y, 0, pip_h - 1))
                 lx_pip = int(np.clip(left_profile[y] * scale_x, 0, pip_w - 1))
                 rx_pip = int(np.clip(right_profile[y] * scale_x, 0, pip_w - 1))
@@ -653,20 +805,16 @@ class LaneBevCarrotNode(Node):
                 pts_mid_pip.append((mx_pip, py_pip))
 
             if len(pts_left_pip) >= 2:
-                # Fill corridor
                 corridor_poly = pts_left_pip + pts_right_pip[::-1]
                 cv2.fillPoly(bev_pip, [np.array(corridor_poly, dtype=np.int32)], (0, 90, 0))
-                # Draw lines
                 cv2.polylines(bev_pip, [np.array(pts_left_pip, dtype=np.int32)], False, (255, 255, 0), 2)
                 cv2.polylines(bev_pip, [np.array(pts_right_pip, dtype=np.int32)], False, (255, 255, 0), 2)
                 cv2.polylines(bev_pip, [np.array(pts_mid_pip, dtype=np.int32)], False, (0, 255, 255), 2)
 
-            # Robot icon at bottom center
             bot_pip_x, bot_pip_y = pip_w // 2, pip_h - 10
             cv2.circle(bev_pip, (bot_pip_x, bot_pip_y), 5, (0, 0, 255), -1)
             cv2.rectangle(bev_pip, (bot_pip_x - 6, bot_pip_y - 8), (bot_pip_x + 6, bot_pip_y + 4), (0, 0, 255), 1)
 
-            # Carrot marker on PiP
             if target_cam_px is not None:
                 c_pip_x = int(np.clip(target_cam_px[0] * scale_x, 0, pip_w - 1))
                 c_pip_y = int(np.clip(max(0, target_cam_px[1] - roi_y) * scale_y, 0, pip_h - 1))
@@ -733,9 +881,15 @@ class LaneBevCarrotNode(Node):
         # 7. Show in Single Window
         if self._show_window:
             try:
-                cv2.namedWindow(self._win_name, cv2.WINDOW_NORMAL)
+                first_open = not getattr(self, '_window_initialized', False)
+                if first_open:
+                    cv2.namedWindow(self._win_name, cv2.WINDOW_NORMAL)
+                    cv2.resizeWindow(self._win_name, fw, fh)
+                    self._window_initialized = True
                 cv2.imshow(self._win_name, vis)
                 cv2.waitKey(1)
+                if first_open:
+                    _pin_x11_window_topmost(self._win_name)
             except Exception as e:
                 self.get_logger().warn(f'cv2.imshow: {e}', throttle_duration_sec=10.0)
 
@@ -795,7 +949,7 @@ class LaneBevCarrotNode(Node):
         # Avoid preempting Nav2 repeatedly while it executes an avoidance arc:
         on_curve = self._last_curvature > 0.35
         shift_thresh = 0.65 if on_curve else 1.00
-        shift_dt = 1.4 if on_curve else 2.0
+        shift_dt = 1.8 if on_curve else 2.5
         if (dist_robot_to_carrot < 0.85 and time_elapsed >= 1.0) or (dist_moved >= shift_thresh and time_elapsed >= shift_dt):
             self._last_pub_time = now_sec
             return True
@@ -888,27 +1042,32 @@ class LaneBevCarrotNode(Node):
         if detection_mode != "NO_ROAD" and centerline_pts:
             has_profiles = (left_profile is not None and right_profile is not None)
             for u_mid, v_full in centerline_pts:
-                pt_ground = self._px_to_ground(u_mid, v_full, cam_pos, R_cam)
-                if pt_ground is not None:
-                    d = math.hypot(pt_ground[0] - rx_map, pt_ground[1] - ry_map)
-                    projected_midpoints.append({
-                        'cam_px': (int(round(u_mid)), int(round(v_full))),
-                        'ground': pt_ground,
-                        'dist': d,
-                        'lat_frac': 0.0,
-                    })
+                u_i, v_i = int(round(u_mid)), int(round(v_full))
+                if self._px_in_drive_zone((u_i, v_i), drivable_corridor):
+                    pt_ground = self._px_to_ground(u_mid, v_full, cam_pos, R_cam)
+                    if pt_ground is not None:
+                        d = math.hypot(pt_ground[0] - rx_map, pt_ground[1] - ry_map)
+                        projected_midpoints.append({
+                            'cam_px': (u_i, v_i),
+                            'ground': pt_ground,
+                            'dist': d,
+                            'lat_frac': 0.0,
+                        })
 
                 if has_profiles:
-                    row_idx = max(0, min(roi_h - 1, int(round(v_full)) - roi_y))
+                    row_idx = max(0, min(roi_h - 1, v_i - roi_y))
                     half_w_px = 0.5 * max(0.0, float(right_profile[row_idx] - left_profile[row_idx]))
                     if half_w_px >= 25.0:
                         for frac in (-0.35, 0.35, -0.58, 0.58):
                             u_lat = float(np.clip(u_mid + frac * half_w_px, 0, fw - 1))
+                            u_lat_i = int(round(u_lat))
+                            if not self._px_in_drive_zone((u_lat_i, v_i), drivable_corridor):
+                                continue
                             pt_lat = self._px_to_ground(u_lat, v_full, cam_pos, R_cam)
                             if pt_lat is not None:
                                 d_lat = math.hypot(pt_lat[0] - rx_map, pt_lat[1] - ry_map)
                                 projected_laterals.append({
-                                    'cam_px': (int(round(u_lat)), int(round(v_full))),
+                                    'cam_px': (u_lat_i, v_i),
                                     'ground': pt_lat,
                                     'dist': d_lat,
                                     'lat_frac': frac,
@@ -939,7 +1098,7 @@ class LaneBevCarrotNode(Node):
                 return
 
             # Proximity Zone: snap carrot to final goal
-            proximity_threshold = max(self._goal_tol * 2.0, self._carrot_dist * 0.8)
+            proximity_threshold = max(self._goal_tol * 2.0, self._carrot_dist * 0.8, 3.0)
             if dist_to_goal < proximity_threshold:
                 carrot = (gx, gy)
                 target_cam_px = self._map_to_cam_px(gx, gy, cam_pos, R_cam)
@@ -965,22 +1124,30 @@ class LaneBevCarrotNode(Node):
             now_sec = self.get_clock().now().nanoseconds * 1e-9
             obs_ahead = self._obstacle_ahead(rx_map, ry_map, map_yaw)
 
-            # Hold active Nav2 avoidance plan ONLY while an obstacle is genuinely ahead
-            if self._avoid_mode and now_sec < self._avoid_lock_until and obs_ahead:
-                if self._avoid_target is not None:
-                    dist_avoid = math.hypot(self._avoid_target[0] - rx_map, self._avoid_target[1] - ry_map)
-                    if dist_avoid > 0.65:
-                        carrot = self._avoid_target
-                        target_cam_px = self._map_to_cam_px(carrot[0], carrot[1], cam_pos, R_cam)
-                        mode = "NAV2_AVOID_LOCK"
-                        self._render_and_show_debug(frame, drivable_corridor, left_profile, right_profile,
-                                                    mid_profile, centerline_pts, carrot, target_cam_px,
-                                                    mode, rx_map, ry_map, dist_to_goal, cam_pos, R_cam, roi_y, roi_h)
-                        return
+            # Hold active Nav2 avoidance plan only until lock expires so side carrots can be re-evaluated
+            if self._avoid_mode and self._avoid_target is not None:
+                is_avoid_final = (self._avoid_target[0] == gx and self._avoid_target[1] == gy)
+                if now_sec < self._avoid_lock_until:
+                    avoid_px = self._pt_in_drive_zone(
+                        self._avoid_target[0], self._avoid_target[1], cam_pos, R_cam, drivable_corridor
+                    )
+                    if is_avoid_final or avoid_px is not None:
+                        dist_avoid = math.hypot(self._avoid_target[0] - rx_map, self._avoid_target[1] - ry_map)
+                        if dist_avoid > 0.65:
+                            carrot = self._avoid_target
+                            target_cam_px = self._map_to_cam_px(carrot[0], carrot[1], cam_pos, R_cam) if is_avoid_final else avoid_px
+                            mode = "NAV2_AVOID_LOCK"
+                            self._render_and_show_debug(frame, drivable_corridor, left_profile, right_profile,
+                                                        mid_profile, centerline_pts, carrot, target_cam_px,
+                                                        mode, rx_map, ry_map, dist_to_goal, cam_pos, R_cam, roi_y, roi_h)
+                            return
+                    else:
+                        self._avoid_mode = False
+                        self._avoid_target = None
 
             best_score = float('inf')
             center_blocked_by_hazard = False
-            min_mid_dist = 1.25 if (obs_ahead and dist_to_goal > 1.5) else 0.60
+            min_mid_dist = max(self._min_proj, min(0.8, eff_carrot_dist * 0.5))
             for cand in projected_midpoints:
                 pt = cand['ground']
                 d = cand['dist']
@@ -1008,8 +1175,13 @@ class LaneBevCarrotNode(Node):
                     mode = "LANE_FOLLOW_GOAL" if detection_mode == "LANE_CENTERING" else "ROAD_FOLLOW_GOAL"
 
             if carrot is not None:
-                carrot = self._stabilize_carrot(carrot)
-                target_cam_px = self._map_to_cam_px(carrot[0], carrot[1], cam_pos, R_cam) or target_cam_px
+                carrot, target_cam_px = self._limit_carrot_heading(
+                    carrot, target_cam_px, rx_map, ry_map, map_yaw,
+                    cam_pos, R_cam, drivable_corridor
+                )
+                carrot, target_cam_px = self._stabilize_in_drive_zone(
+                    carrot, target_cam_px, cam_pos, R_cam, drivable_corridor
+                )
 
             if carrot is not None:
                 if not obs_ahead:
@@ -1033,6 +1205,8 @@ class LaneBevCarrotNode(Node):
                     if d > self._max_carrot_dist or d > dist_to_goal:
                         continue
                     if not self._is_safe(pt[0], pt[1]):
+                        continue
+                    if not self._is_path_hazard_free(rx_map, ry_map, pt[0], pt[1]):
                         continue
                     c_vec = np.array([pt[0] - rx_map, pt[1] - ry_map])
                     proj = float(np.dot(c_vec, goal_dir))
@@ -1067,26 +1241,39 @@ class LaneBevCarrotNode(Node):
             # Verified bypass / global Nav2 route fallback (NEVER publish unverified DIRECT_NAV_GOAL)
             if carrot is None:
                 self._streak += 1
+                held_px = (
+                    self._pt_in_drive_zone(
+                        self._last_pub_carrot[0], self._last_pub_carrot[1], cam_pos, R_cam, drivable_corridor
+                    )
+                    if self._last_pub_carrot is not None else None
+                )
                 if (
-                    self._streak < 4
+                    not (obs_ahead or center_blocked_by_hazard)
+                    and self._streak < 4
                     and self._last_pub_carrot is not None
+                    and held_px is not None
                     and math.hypot(self._last_pub_carrot[0] - rx_map, self._last_pub_carrot[1] - ry_map) > 0.6
                     and self._is_hazard_free(self._last_pub_carrot[0], self._last_pub_carrot[1])
                 ):
                     carrot = self._last_pub_carrot
-                    target_cam_px = self._map_to_cam_px(carrot[0], carrot[1], cam_pos, R_cam)
+                    target_cam_px = held_px
                     mode = "HOLD_AVOID_CARROT"
                 else:
                     goal_yaw = math.atan2(goal_dy, goal_dx)
                     safe_fb = self._fallback_carrot(rx_map, ry_map, goal_dir, goal_yaw, dist_to_goal)
-                    if safe_fb is not None and not obs_ahead:
+                    fb_px = (
+                        self._pt_in_drive_zone(safe_fb[0], safe_fb[1], cam_pos, R_cam, drivable_corridor)
+                        if safe_fb is not None else None
+                    )
+                    if safe_fb is not None and fb_px is not None and not obs_ahead:
                         carrot = safe_fb
+                        target_cam_px = fb_px
                         mode = "SAFE_FALLBACK_CARROT"
                     else:
                         # Hand /final_goal directly to SmacPlanner2D so Nav2 plans globally around obstacles
                         carrot = (gx, gy)
+                        target_cam_px = self._map_to_cam_px(carrot[0], carrot[1], cam_pos, R_cam)
                         mode = "NAV2_GLOBAL_BYPASS"
-                    target_cam_px = self._map_to_cam_px(carrot[0], carrot[1], cam_pos, R_cam)
                     if obs_ahead or center_blocked_by_hazard:
                         self._avoid_mode = True
                         self._avoid_target = carrot
@@ -1094,10 +1281,18 @@ class LaneBevCarrotNode(Node):
             else:
                 self._streak = 0
 
-            # Publish carrot to Nav2 (unless avoidance target lock is holding current goal)
+            # Publish carrot to Nav2 (throttle global bypass preemptions)
             is_final = (carrot[0] == gx and carrot[1] == gy)
             if mode == "NAV2_GLOBAL_BYPASS":
-                if self._last_pub_carrot is None or math.hypot(self._last_pub_carrot[0] - gx, self._last_pub_carrot[1] - gy) > 0.10:
+                time_since_pub = now_sec - self._last_pub_time
+                if (
+                    self._last_pub_carrot is None
+                    or (
+                        math.hypot(self._last_pub_carrot[0] - gx, self._last_pub_carrot[1] - gy) > 0.10
+                        and time_since_pub >= 2.0
+                    )
+                ):
+                    self._last_pub_time = now_sec
                     self._publish_carrot(carrot, rx_map, ry_map, is_final=True)
             elif self._should_publish(carrot, rx_map, ry_map, is_final=is_final):
                 self._publish_carrot(carrot, rx_map, ry_map, is_final=is_final)
@@ -1119,7 +1314,7 @@ class LaneBevCarrotNode(Node):
                 mode = "ROAD CENTERING (UNMARKED ROAD)"
             eff_carrot_dist = self._carrot_dist * (1.0 - 0.30 * min(1.0, self._last_curvature))
             obs_ahead = self._obstacle_ahead(rx_map, ry_map, map_yaw)
-            min_mid_dist = 1.25 if obs_ahead else 0.60
+            min_mid_dist = max(self._min_proj, min(0.8, eff_carrot_dist * 0.5))
             best_score = float('inf')
             center_blocked_by_hazard = False
             for cand in projected_midpoints:
@@ -1138,8 +1333,13 @@ class LaneBevCarrotNode(Node):
                     target_cam_px = cand['cam_px']
 
             if carrot is not None:
-                carrot = self._stabilize_carrot(carrot)
-                target_cam_px = self._map_to_cam_px(carrot[0], carrot[1], cam_pos, R_cam) or target_cam_px
+                carrot, target_cam_px = self._limit_carrot_heading(
+                    carrot, target_cam_px, rx_map, ry_map, map_yaw,
+                    cam_pos, R_cam, drivable_corridor
+                )
+                carrot, target_cam_px = self._stabilize_in_drive_zone(
+                    carrot, target_cam_px, cam_pos, R_cam, drivable_corridor
+                )
 
             # In-lane lateral avoidance in autonomous/preview mode ONLY on physical hazard
             if carrot is None and (obs_ahead or center_blocked_by_hazard) and projected_laterals:
@@ -1147,6 +1347,8 @@ class LaneBevCarrotNode(Node):
                 for cand in projected_laterals:
                     pt = cand['ground']
                     if not self._is_safe(pt[0], pt[1]):
+                        continue
+                    if not self._is_path_hazard_free(rx_map, ry_map, pt[0], pt[1]):
                         continue
                     clearance = self._lateral_clearance(pt[0], pt[1])
                     score = abs(cand['dist'] - eff_carrot_dist) - 0.65 * clearance + 0.35 * abs(cand['lat_frac'])
@@ -1156,11 +1358,14 @@ class LaneBevCarrotNode(Node):
                         target_cam_px = cand['cam_px']
                         mode = "LANE_AVOID_OBSTACLE"
 
-            # If no point passed safety, pick safe fallback along road centerline
+            # If no point passed safety, pick safe fallback along road centerline inside drive zone
             if carrot is None and len(projected_midpoints) > 0:
                 mid_idx = min(len(projected_midpoints) - 1, len(projected_midpoints) // 2)
-                carrot = self._stabilize_carrot(projected_midpoints[mid_idx]['ground'])
-                target_cam_px = self._map_to_cam_px(carrot[0], carrot[1], cam_pos, R_cam) or projected_midpoints[mid_idx]['cam_px']
+                carrot, target_cam_px = self._stabilize_in_drive_zone(
+                    projected_midpoints[mid_idx]['ground'],
+                    projected_midpoints[mid_idx]['cam_px'],
+                    cam_pos, R_cam, drivable_corridor,
+                )
 
             # Publish autonomous midpoint carrot if enabled
             if carrot is not None and self._publish_without_goal:

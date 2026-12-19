@@ -1,0 +1,26 @@
+<!--
+  Custom Nav2 Humble (BT.CPP v3) NavigateThroughPoses behavior tree.
+  Spin, Wait, and BackUp recoveries are disabled.
+  Includes a single ClearEntireCostmap retry for planning and following
+  so transient noise scans do not abort goals immediately.
+  Normal replanning at 0.333 Hz is preserved.
+-->
+<root main_tree_to_execute="MainTree">
+  <BehaviorTree ID="MainTree">
+    <PipelineSequence name="NavigateWithReplanning">
+      <RateController hz="0.333">
+        <RecoveryNode number_of_retries="1" name="ComputePathThroughPoses">
+          <Sequence>
+            <RemovePassedGoals input_goals="{goals}" output_goals="{goals}" radius="0.7"/>
+            <ComputePathThroughPoses goals="{goals}" path="{path}" planner_id="GridBased"/>
+          </Sequence>
+          <ClearEntireCostmap name="ClearGlobalCostmap-Context" service_name="global_costmap/clear_entirely_global_costmap"/>
+        </RecoveryNode>
+      </RateController>
+      <RecoveryNode number_of_retries="1" name="FollowPath">
+        <FollowPath path="{path}" controller_id="FollowPath"/>
+        <ClearEntireCostmap name="ClearLocalCostmap-Context" service_name="local_costmap/clear_entirely_local_costmap"/>
+      </RecoveryNode>
+    </PipelineSequence>
+  </BehaviorTree>
+</root>
