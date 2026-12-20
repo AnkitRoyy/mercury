@@ -9,7 +9,7 @@ WHY GLOBAL COSTMAP:
   Potholes don't move. Once detected and projected to map coordinates,
   they must persist even after the pothole leaves the camera FOV.
   The global costmap (map frame, persistent) is the right place.
-  Nav2's global planner + DWB local planner both read it → robot
+  Nav2's global planner + MPPI local planner both read it → robot
   avoids potholes from far away AND up close.
 
 DETECTION LOGIC (inverse of lane_costmap _filter_blobs):

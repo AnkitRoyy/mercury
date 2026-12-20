@@ -105,7 +105,7 @@ def generate_launch_description():
             'obstacle_pixels_outside': 48,
             'free_pixels_inside':      32,
 
-            # Performance
+            # Performance (global_costmap updates at 2Hz; every 2nd frame keeps CPU free for Nav2 & SLAM)
             'publish_rate':     2.0,
             'process_every_n':  2,
 

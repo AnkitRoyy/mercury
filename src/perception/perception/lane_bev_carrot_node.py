@@ -21,6 +21,7 @@ Features:
 
 from collections import deque
 from std_msgs.msg import Bool
+from rcl_interfaces.msg import SetParametersResult
 import ctypes, math, json, os, subprocess
 import numpy as np
 import cv2
@@ -129,7 +130,8 @@ class LaneBevCarrotNode(Node):
         super().__init__('lane_bev_carrot')
 
         # ── Parameters ────────────────────────────────────────────────────────
-        self.declare_parameter('carrot_dist_m',          1.6)
+        self.declare_parameter('use_carrot',             True)
+        self.declare_parameter('carrot_dist_m',          2.5)
         self.declare_parameter('goal_tolerance',         0.35)
         self.declare_parameter('publish_rate',           8.0)
         self.declare_parameter('allow_standalone_nn',    True)
@@ -138,15 +140,15 @@ class LaneBevCarrotNode(Node):
         self.declare_parameter('image_width',            640)
         self.declare_parameter('image_height',           480)
         self.declare_parameter('min_proj_m',             0.3)
-        self.declare_parameter('max_proj_m',             5.0)
-        self.declare_parameter('max_carrot_dist_m',      3.5)
+        self.declare_parameter('max_proj_m',             6.0)
+        self.declare_parameter('max_carrot_dist_m',      4.5)
         self.declare_parameter('roi_top_frac',           0.35)
         self.declare_parameter('white_v_min',            170)
         self.declare_parameter('white_s_max',            60)
         self.declare_parameter('safe_cost_max',          50)
-        self.declare_parameter('min_clear_m',            0.70)
+        self.declare_parameter('min_clear_m',            0.85)
         self.declare_parameter('obstacle_min_range',     0.50)
-        self.declare_parameter('safety_radius',          0.45)
+        self.declare_parameter('safety_radius',          0.50)
         self.declare_parameter('max_carrot_heading_deg', 18.0)
         self.declare_parameter('show_window',            True)
         self.declare_parameter('show_debug',             True)
@@ -159,6 +161,7 @@ class LaneBevCarrotNode(Node):
         self.declare_parameter('straight_ahead_dist_m',  0.75)
 
         p = lambda n: self.get_parameter(n).value
+        self._use_carrot          = bool(p('use_carrot'))
         self._carrot_dist         = float(p('carrot_dist_m'))
         self._goal_tol            = float(p('goal_tolerance'))
         rate                      = float(p('publish_rate'))
@@ -270,12 +273,14 @@ class LaneBevCarrotNode(Node):
         self._pub = self.create_publisher(PoseStamped, '/goal_pose', 10)
         self._carrot_debug_pub = self.create_publisher(Image, '/perception/carrot_debug/image', sq)
 
-        # Timer
+        # Timer & live parameter callback
+        self.add_on_set_parameters_callback(self._on_param_change)
         self.create_timer(1.0 / rate, self._tick)
 
         self.get_logger().info(
             f'LaneBevCarrotNode v6 [Strict Lane Midpoint] initialized | '
-            f'carrot_dist={self._carrot_dist}m | publish_without_goal={self._publish_without_goal}')
+            f'use_carrot={self._use_carrot} | carrot_dist={self._carrot_dist}m | '
+            f'publish_without_goal={self._publish_without_goal}')
 
     def _init_tracker(self) -> NeuralLaneTracker:
         """Initializes NeuralLaneTracker (mask-only during bringup, standalone optional)."""
@@ -298,6 +303,20 @@ class LaneBevCarrotNode(Node):
             return NeuralLaneTracker(cfg=cfg, is_video=True)
 
     # ── Callbacks ──────────────────────────────────────────────────────────────
+
+    def _on_param_change(self, params):
+        for param in params:
+            if param.name == 'use_carrot':
+                self._use_carrot = bool(param.value)
+                self._avoid_mode = False
+                self._avoid_target = None
+                self._streak = 0
+                if not self._use_carrot:
+                    self._final_published = False
+                self.get_logger().info(
+                    f'Runtime mode switched: use_carrot={self._use_carrot}'
+                )
+        return SetParametersResult(successful=True)
 
     def _goal_cb(self, msg: PoseStamped):
         self._final_goal   = msg
@@ -1097,6 +1116,22 @@ class LaneBevCarrotNode(Node):
                                             mode, rx_map, ry_map, dist_to_goal, cam_pos, R_cam, roi_y, roi_h)
                 return
 
+            # Direct Final Goal Mode (use_carrot=False): send /final_goal once to Nav2 without carrot preemption
+            if not self._use_carrot:
+                carrot = (gx, gy)
+                target_cam_px = self._map_to_cam_px(gx, gy, cam_pos, R_cam)
+                mode = "DIRECT_FINAL_GOAL"
+                self._avoid_mode = False
+                self._avoid_target = None
+                if (not self._final_published) or self._last_pub_carrot is None or math.hypot(
+                    self._last_pub_carrot[0] - gx, self._last_pub_carrot[1] - gy
+                ) > 0.05:
+                    self._publish_carrot(carrot, rx_map, ry_map, is_final=True)
+                self._render_and_show_debug(frame, drivable_corridor, left_profile, right_profile,
+                                            mid_profile, centerline_pts, carrot, target_cam_px,
+                                            mode, rx_map, ry_map, dist_to_goal, cam_pos, R_cam, roi_y, roi_h)
+                return
+
             # Proximity Zone: snap carrot to final goal
             proximity_threshold = max(self._goal_tol * 2.0, self._carrot_dist * 0.8, 3.0)
             if dist_to_goal < proximity_threshold:
@@ -1147,7 +1182,7 @@ class LaneBevCarrotNode(Node):
 
             best_score = float('inf')
             center_blocked_by_hazard = False
-            min_mid_dist = max(self._min_proj, min(0.8, eff_carrot_dist * 0.5))
+            min_mid_dist = 1.35 if obs_ahead else max(self._min_proj, min(0.8, eff_carrot_dist * 0.5))
             for cand in projected_midpoints:
                 pt = cand['ground']
                 d = cand['dist']
@@ -1205,8 +1240,6 @@ class LaneBevCarrotNode(Node):
                     if d > self._max_carrot_dist or d > dist_to_goal:
                         continue
                     if not self._is_safe(pt[0], pt[1]):
-                        continue
-                    if not self._is_path_hazard_free(rx_map, ry_map, pt[0], pt[1]):
                         continue
                     c_vec = np.array([pt[0] - rx_map, pt[1] - ry_map])
                     proj = float(np.dot(c_vec, goal_dir))
@@ -1314,7 +1347,7 @@ class LaneBevCarrotNode(Node):
                 mode = "ROAD CENTERING (UNMARKED ROAD)"
             eff_carrot_dist = self._carrot_dist * (1.0 - 0.30 * min(1.0, self._last_curvature))
             obs_ahead = self._obstacle_ahead(rx_map, ry_map, map_yaw)
-            min_mid_dist = max(self._min_proj, min(0.8, eff_carrot_dist * 0.5))
+            min_mid_dist = 1.35 if obs_ahead else max(self._min_proj, min(0.8, eff_carrot_dist * 0.5))
             best_score = float('inf')
             center_blocked_by_hazard = False
             for cand in projected_midpoints:
@@ -1348,8 +1381,6 @@ class LaneBevCarrotNode(Node):
                     pt = cand['ground']
                     if not self._is_safe(pt[0], pt[1]):
                         continue
-                    if not self._is_path_hazard_free(rx_map, ry_map, pt[0], pt[1]):
-                        continue
                     clearance = self._lateral_clearance(pt[0], pt[1])
                     score = abs(cand['dist'] - eff_carrot_dist) - 0.65 * clearance + 0.35 * abs(cand['lat_frac'])
                     if score < best_lat_score:
@@ -1367,8 +1398,8 @@ class LaneBevCarrotNode(Node):
                     cam_pos, R_cam, drivable_corridor,
                 )
 
-            # Publish autonomous midpoint carrot if enabled
-            if carrot is not None and self._publish_without_goal:
+            # Publish autonomous midpoint carrot if enabled and use_carrot is active
+            if carrot is not None and self._publish_without_goal and self._use_carrot:
                 if self._should_publish(carrot, rx_map, ry_map, is_final=False):
                     self._publish_carrot(carrot, rx_map, ry_map, is_final=False)
 

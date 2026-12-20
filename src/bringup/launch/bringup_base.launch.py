@@ -32,6 +32,12 @@ def generate_launch_description():
         description='Camera horizontal FOV in radians'
     )
 
+    declare_use_carrot_arg = DeclareLaunchArgument(
+        'use_carrot',
+        default_value='true',
+        description='Enable intermediate lane carrot publishing (false = forward /final_goal once to Nav2)'
+    )
+
     use_sim_time = LaunchConfiguration('use_sim_time')
     localization_launch = LaunchConfiguration('localization_launch')
     camera_hfov = LaunchConfiguration('camera_hfov')
@@ -93,7 +99,8 @@ def generate_launch_description():
         output='screen',
         parameters=[{
             'use_sim_time':          use_sim_time,
-            'carrot_dist_m':         1.6,
+            'use_carrot':            ParameterValue(LaunchConfiguration('use_carrot'), value_type=bool),
+            'carrot_dist_m':         2.5,
             'goal_tolerance':        0.35,
             'publish_rate':          8.0,
             'allow_standalone_nn':   False,
@@ -102,11 +109,12 @@ def generate_launch_description():
             'image_width':           640,
             'image_height':          480,
             'min_proj_m':            0.3,
-            'max_proj_m':            5.0,
-            'max_carrot_dist_m':     3.5,
+            'max_proj_m':            6.0,
+            'max_carrot_dist_m':     4.5,
             'safe_cost_max':         50,
+            'min_clear_m':           0.85,
             'obstacle_min_range':    0.50,
-            'safety_radius':         0.55,
+            'safety_radius':         0.50,
             'show_window':           True,
             'show_debug':            True,
             'publish_without_goal':  False,
@@ -131,6 +139,7 @@ def generate_launch_description():
         declare_use_sim_time_arg,
         declare_localization_launch_arg,
         declare_camera_hfov_arg,
+        declare_use_carrot_arg,
         description,
         localization,
         planning,
