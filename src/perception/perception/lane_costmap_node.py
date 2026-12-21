@@ -1,30 +1,15 @@
 """
-lane_costmap_node.py  (v5 — circularity fix)
----------------------------------------------
-Adds a circularity gate on top of v4's minAreaRect aspect filter.
 
-ROOT CAUSE of residual pothole leakage (v4)
--------------------------------------------
-When a pothole is viewed at an angle / distance, perspective foreshortening
-can stretch its bounding oval so that minAreaRect aspect ≥ 2.5 — it passes
-the aspect filter even though it is clearly a round blob.
+lane_costmap_node.py (v7 — Curved Ego-Lane + Low-Light Semantic Perception)
+---------------------------------------------------------------------------
+Illumination-invariant road costmap generator for Mercury UGV using
+`perception.lane_tracker_core.NeuralLaneTracker`.
 
-FIX: circularity = 4π × area / perimeter²
-  • Circle / oval  → circularity ≈ 0.6–1.0  (REJECT)
-  • Lane stripe    → circularity ≈ 0.05–0.25 (KEEP)
-  This holds regardless of perspective or viewing angle because both
-  area and perimeter scale proportionally with foreshortening.
-
-A blob now passes _filter_blobs only when BOTH conditions hold:
-  1. minAreaRect aspect  ≥  blob_min_aspect   (elongated shape)
-  2. circularity         <  blob_max_circularity  (not round)
-
-New parameter: ``blob_max_circularity`` (default 0.35)
-  Potholes stay above 0.45 even when foreshortened.
-  Lane stripes stay below 0.25 on straight and curved sections.
-  Gap between 0.25 and 0.45 gives comfortable margin → use 0.35.
-
-All other logic (projection, decay, Hough) is unchanged from v4.
+Publishes:
+  - /perception/road_costmap    (OccupancyGrid, lethal walls + free interior)
+  - /perception/semantic_mask   (mono8 4-class mask 0/1/2/3 for downstream nodes)
+  - /perception/road_mask       (mono8 binary drivable surface mask)
+  - /perception/lane_debug/image (BGR debug overlay)
 """
 
 import math
@@ -43,6 +28,16 @@ import tf2_ros
 from cv_bridge import CvBridge
 from nav_msgs.msg import OccupancyGrid
 from sensor_msgs.msg import Image
+
+from perception.lane_tracker_core import (
+    NeuralLaneTracker,
+    TrackerConfig,
+    _extract_ego_road_roi,
+    _extract_marking_tracks,
+    compute_pinhole_intrinsics,
+    load_segmentation_engine,
+    resolve_model_path,
+)
 
 
 _R_OPT_TO_LINK = np.array(
@@ -66,57 +61,42 @@ class LaneCostmapNode(Node):
         super().__init__('lane_costmap')
 
         # ── Parameters ──────────────────────────────────────────────────────
-        self.declare_parameter('map_width_m',    70.0)
-        self.declare_parameter('map_height_m',   70.0)
-        self.declare_parameter('resolution',      0.10)
-        self.declare_parameter('map_origin_x',  -35.0)
-        self.declare_parameter('map_origin_y',  -35.0)
-        self.declare_parameter('publish_rate',    5.0)
+        self.declare_parameter('map_width_m',    150.0)
+        self.declare_parameter('map_height_m',   150.0)
+        self.declare_parameter('resolution',       0.10)
+        self.declare_parameter('map_origin_x',   -75.0)
+        self.declare_parameter('map_origin_y',   -75.0)
+        self.declare_parameter('publish_rate',     5.0)
 
         # Camera
-        self.declare_parameter('camera_hfov',    1.047)
-        self.declare_parameter('image_width',    640)
-        self.declare_parameter('image_height',   480)
-        self.declare_parameter('roi_top_frac',   0.35)
+        self.declare_parameter('camera_hfov',     1.047)
+        self.declare_parameter('image_width',     640)
+        self.declare_parameter('image_height',    480)
+        self.declare_parameter('roi_top_frac',    0.35)
 
         # Projection safety gates
-        self.declare_parameter('max_proj_m',     5.0)
-        self.declare_parameter('min_proj_m',     0.3)
-        self.declare_parameter('forward_only',   True)
+        self.declare_parameter('max_proj_m',     10.0)
+        self.declare_parameter('min_proj_m',      0.3)
+        self.declare_parameter('forward_only',    True)
 
-        # Lane marking thresholds
-        self.declare_parameter('white_v_min',    130)
-        self.declare_parameter('white_s_max',     80)
-        self.declare_parameter('sample_rows',      8)
-        self.declare_parameter('process_every_n',  3)
-        self.declare_parameter('lethal_band_px',  20)
-
-        # ── Blob / pothole filter ────────────────────────────────────────────
-        # minAreaRect aspect ratio gate (long/short ≥ this to keep).
-        self.declare_parameter('blob_min_aspect',     2.5)
-
-        # NEW: circularity gate.  4π·area/perimeter².
-        # Ovals/potholes ≥ 0.45 even when foreshortened.
-        # Lane stripes   ≤ 0.25 regardless of angle.
-        # Default 0.35 sits in the middle of that gap.
+        # Lane marking thresholds & filters
+        self.declare_parameter('sample_rows',       8)
+        self.declare_parameter('process_every_n',   2)
+        self.declare_parameter('lethal_band_px',   20)
+        self.declare_parameter('blob_min_aspect',  2.5)
         self.declare_parameter('blob_max_circularity', 0.35)
+        self.declare_parameter('blob_min_area',    60)
 
-        # Minimum blob area in pixels (removes isolated speckle noise).
-        self.declare_parameter('blob_min_area',   60)
-
-        # Hough parameters
-        self.declare_parameter('hough_min_len',   25.0)
-        self.declare_parameter('hough_max_gap',   40.0)
-        self.declare_parameter('hough_threshold', 15)
-
-        # Very loose span sanity check.
-        self.declare_parameter('min_span_frac',   0.03)
-
-        # Costmap write params
+        # Legacy parameters declared for launch compatibility
+        self.declare_parameter('hough_min_len',    20.0)
+        self.declare_parameter('hough_max_gap',    40.0)
+        self.declare_parameter('hough_threshold',  15)
+        self.declare_parameter('min_span_frac',    0.03)
+        self.declare_parameter('white_v_min',     170)
+        self.declare_parameter('white_s_max',      60)
         self.declare_parameter('obstacle_pixels_outside', 48)
         self.declare_parameter('free_pixels_inside',      32)
 
-        # ── Read ─────────────────────────────────────────────────────────────
         def _p(n): return self.get_parameter(n).value
 
         map_w_m              = float(_p('map_width_m'))
@@ -132,20 +112,11 @@ class LaneCostmapNode(Node):
         self._max_proj       = float(_p('max_proj_m'))
         self._min_proj       = float(_p('min_proj_m'))
         self._fwd_only       = bool(_p('forward_only'))
-        self._white_vmin     = int(_p('white_v_min'))
-        self._white_smax     = int(_p('white_s_max'))
         self._sample_rows    = int(_p('sample_rows'))
         self._skip_n         = int(_p('process_every_n'))
         self._lethal_px      = int(_p('lethal_band_px'))
-        self._blob_min_asp   = float(_p('blob_min_aspect'))
-        self._blob_max_circ  = float(_p('blob_max_circularity'))   # NEW
-        self._blob_min_area  = int(_p('blob_min_area'))
-        self._hough_min_len  = float(_p('hough_min_len'))
-        self._hough_max_gap  = float(_p('hough_max_gap'))
-        self._hough_thresh   = int(_p('hough_threshold'))
-        self._min_span_frac  = float(_p('min_span_frac'))
 
-        # ── Derived ──────────────────────────────────────────────────────────
+        # ── Grid & Optics ───────────────────────────────────────────────────
         self._grid_w = int(round(map_w_m  / self._res))
         self._grid_h = int(round(map_h_m  / self._res))
         self._fx     = (self._img_w / 2.0) / math.tan(self._hfov / 2.0)
@@ -155,8 +126,12 @@ class LaneCostmapNode(Node):
 
         self._grid         = np.full(self._grid_w * self._grid_h, -1, dtype=np.int8)
         self._lethal_stamp = np.zeros(self._grid_w * self._grid_h, dtype=np.float64)
-        self._decay_sec    = 8.0
+        self._decay_sec    = 1.0     # Fast decay clears stale/skewed lane walls quickly while active views refresh
         self._frame_count  = 0
+
+        # ── Initialize Shared Neural Tracker ─────────────────────────────────
+        self._nn_backend = 'None'
+        self._tracker = self._init_tracker()
 
         # ── TF ───────────────────────────────────────────────────────────────
         self._tf_buf = tf2_ros.Buffer()
@@ -177,6 +152,12 @@ class LaneCostmapNode(Node):
         self._bridge  = CvBridge()
         self._map_pub = self.create_publisher(
             OccupancyGrid, '/perception/road_costmap', latched_qos)
+        self._road_mask_pub = self.create_publisher(
+            Image, '/perception/road_mask', sensor_qos)
+        self._semantic_mask_pub = self.create_publisher(
+            Image, '/perception/semantic_mask', sensor_qos)
+        self._debug_pub = self.create_publisher(
+            Image, '/perception/lane_debug/image', sensor_qos)
 
         self.create_subscription(
             Image, '/camera/image_raw', self._image_cb, sensor_qos)
@@ -184,168 +165,44 @@ class LaneCostmapNode(Node):
         self.create_timer(1.0 / rate, self._publish_costmap)
 
         self.get_logger().info(
-            f'LaneCostmapNode v5 | '
+            f'LaneCostmapNode v7 [Curved + LowLight] | backend={self._nn_backend} | '
             f'grid={self._grid_w}×{self._grid_h} @ {self._res}m/cell | '
-            f'blob_min_aspect={self._blob_min_asp} | '
-            f'blob_max_circularity={self._blob_max_circ} | '
-            f'blob_min_area={self._blob_min_area}px²')
+            f'lethal_band={self._lethal_px}px')
 
-    # ═══════════════════════════════════════════════════════════════════
-    # Blob filter — potholes out, lane stripes kept  (v5: + circularity)
-    # ═══════════════════════════════════════════════════════════════════
+    def _init_tracker(self) -> NeuralLaneTracker:
+        """Initializes shared NeuralLaneTracker with OpenVINO / ONNX Runtime."""
+        cfg = TrackerConfig(roi_top_frac=self._roi_top)
+        model_path = resolve_model_path()
+        if not model_path:
+            self.get_logger().error('road_segmentation.onnx not found in perception package or workspace')
+            return NeuralLaneTracker(cfg=cfg, is_video=True)
 
-    def _filter_blobs(self, mask: np.ndarray) -> np.ndarray:
-        """
-        Remove pothole / circular blobs using TWO complementary tests:
+        try:
+            compiled, out_layer, backend = load_segmentation_engine(model_path)
+            self._nn_backend = backend
+            self.get_logger().info(f'Loaded model with {backend} from {model_path}')
+            return NeuralLaneTracker(compiled, out_layer, cfg=cfg, is_video=True)
+        except Exception as e:
+            self.get_logger().error(f'Neural model initialization failed: {e}')
+            return NeuralLaneTracker(cfg=cfg, is_video=True)
 
-        Test 1 — minAreaRect aspect ratio  (long / short side)
-          Rejects obviously round blobs.  Can be fooled by a pothole that
-          is perspective-stretched into an oval with aspect > 2.5.
+    def _lookup_tf_synced(self, target_frame: str, source_frame: str, stamp_msg):
+        if stamp_msg is not None and (stamp_msg.sec > 0 or stamp_msg.nanosec > 0):
+            try:
+                return self._tf_buf.lookup_transform(
+                    target_frame, source_frame, rclpy.time.Time.from_msg(stamp_msg),
+                    timeout=rclpy.duration.Duration(seconds=0.05))
+            except tf2_ros.TransformException:
+                pass
+        return self._tf_buf.lookup_transform(
+            target_frame, source_frame, rclpy.time.Time(),
+            timeout=rclpy.duration.Duration(seconds=0.05))
 
-        Test 2 — circularity  =  4π × area / perimeter²
-          A circle / oval → ≈ 0.7–1.0  regardless of perspective stretch.
-          A lane stripe   → ≈ 0.05–0.25 regardless of angle or distance.
-          This catches the potholes that slip past the aspect gate.
-
-        A blob is KEPT only when BOTH hold:
-          aspect       ≥  blob_min_aspect        (shape is elongated)
-          circularity  <  blob_max_circularity   (shape is not round)
-        """
-        out = np.zeros_like(mask)
-        contours, _ = cv2.findContours(
-            mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-        for cnt in contours:
-            area = cv2.contourArea(cnt)
-            if area < self._blob_min_area:
-                continue                   # speckle noise
-
-            # ── Test 1: minAreaRect aspect ────────────────────────────────
-            rect   = cv2.minAreaRect(cnt)
-            w, h   = rect[1]
-            if w < 1.0 or h < 1.0:
-                continue
-            aspect = max(w, h) / min(w, h)
-
-            if aspect < self._blob_min_asp:
-                self.get_logger().debug(
-                    f'[LaneCostmap] blob rejected (aspect={aspect:.2f} < '
-                    f'{self._blob_min_asp}): area={area:.0f}')
-                continue
-
-            # ── Test 2: circularity ───────────────────────────────────────
-            perimeter = cv2.arcLength(cnt, closed=True)
-            if perimeter < 1.0:
-                continue
-            circularity = (4.0 * math.pi * area) / (perimeter * perimeter)
-
-            if circularity >= self._blob_max_circ:
-                self.get_logger().debug(
-                    f'[LaneCostmap] blob rejected (circularity={circularity:.3f} ≥ '
-                    f'{self._blob_max_circ}): area={area:.0f} aspect={aspect:.2f}')
-                continue
-
-            # Both tests passed — keep this blob as a lane marking
-            cv2.drawContours(out, [cnt], -1, 255, cv2.FILLED)
-
-        return out
-
-    # ═══════════════════════════════════════════════════════════════════
-    # Lane boundary detection
-    # ═══════════════════════════════════════════════════════════════════
-
-    def _detect_lines(self, frame):
-        """
-        Returns (left_fit, right_fit, roi_y, roi_h, fw).
-        Each fit is (m, b) or None.
-        """
-        fh, fw = frame.shape[:2]
-        roi_y  = int(fh * self._roi_top)
-        roi    = frame[roi_y:fh, :]
-        roi_h  = roi.shape[0]
-        img_cx = fw / 2.0
-
-        # Step 1 — white pixel mask
-        hsv  = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        mask = cv2.inRange(hsv,
-                           np.array([0,   0,               self._white_vmin]),
-                           np.array([180, self._white_smax, 255]))
-        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-        _, bright = cv2.threshold(
-            gray, self._white_vmin, 255, cv2.THRESH_BINARY)
-        mask = cv2.bitwise_and(mask, bright)
-
-        # Step 2 — remove pothole blobs (aspect + circularity)
-        mask = self._filter_blobs(mask)
-
-        # Step 3 — morphological close to bridge stripe gaps
-        k    = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 25))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k)
-
-        # Step 4 — Canny
-        edges = cv2.Canny(mask, 30, 100)
-
-        # Step 5 — Hough
-        lines = cv2.HoughLinesP(
-            edges, 1, np.pi / 180,
-            threshold=self._hough_thresh,
-            minLineLength=self._hough_min_len,
-            maxLineGap=self._hough_max_gap)
-
-        left_segs, right_segs = [], []
-        if lines is not None:
-            for ln in lines:
-                x1, y1, x2, y2 = ln[0]
-                if x2 == x1:
-                    continue
-                slope = abs((y2 - y1) / float(x2 - x1))
-                if not (0.2 <= slope <= 4.0):
-                    continue
-                length = float(np.hypot(x2 - x1, y2 - y1))
-                if (x1 + x2) / 2.0 < img_cx:
-                    left_segs.append((x1, y1, x2, y2, length))
-                else:
-                    right_segs.append((x1, y1, x2, y2, length))
-
-        # Step 6 — weighted fit with loose span check
-        def _fit(segs):
-            if not segs:
-                return None
-            ms, bs, ws = [], [], []
-            y_vals = []
-            for (x1, y1, x2, y2, w) in segs:
-                dx = float(x2 - x1)
-                if dx == 0:
-                    continue
-                m = (y2 - y1) / dx
-                ms.append(m)
-                bs.append(y1 - m * x1)
-                ws.append(w)
-                y_vals.extend([y1, y2])
-            if not ms:
-                return None
-
-            if self._min_span_frac > 0.0 and y_vals:
-                y_span   = max(y_vals) - min(y_vals)
-                min_span = self._min_span_frac * roi_h
-                if y_span < min_span:
-                    return None
-
-            tw   = sum(ws)
-            m_av = sum(m * w for m, w in zip(ms, ws)) / tw
-            b_av = sum(b * w for b, w in zip(bs, ws)) / tw
-            return (m_av, b_av) if abs(m_av) > 1e-6 else None
-
-        return _fit(left_segs), _fit(right_segs), roi_y, roi_h, fw
-
-    # ═══════════════════════════════════════════════════════════════════
-    # Projection: pixel → ground (z=0, map frame)
-    # ═══════════════════════════════════════════════════════════════════
-
-    def _project(self, u, v, cam_pos, R_map, robot_pos, robot_fwd):
+    def _project_ground(self, u, v, cam_pos, R_map, robot_pos, robot_fwd):
+        """Ray-casts image pixel (u, v) into ground (wx, wy) in map frame."""
         ray_opt = np.array([(u - self._cx) / self._fx,
-                             (v - self._cy) / self._fy,
-                             1.0], dtype=np.float64)
+                            (v - self._cy) / self._fy,
+                            1.0], dtype=np.float64)
         ray_map = R_map @ (_R_OPT_TO_LINK @ ray_opt)
 
         if abs(ray_map[2]) < 1e-4:
@@ -365,29 +222,83 @@ class LaneCostmapNode(Node):
             if robot_fwd[0] * (wx - robot_pos[0]) + \
                robot_fwd[1] * (wy - robot_pos[1]) < 0.0:
                 return None
+        return float(wx), float(wy)
 
+    def _world_to_cell(self, wx: float, wy: float):
         col = int((wx - self._origin_x) / self._res)
         row = int((wy - self._origin_y) / self._res)
         if not (0 <= col < self._grid_w and 0 <= row < self._grid_h):
             return None
         return col, row
 
-    # ═══════════════════════════════════════════════════════════════════
-    # Costmap write
-    # ═══════════════════════════════════════════════════════════════════
+    def _project(self, u, v, cam_pos, R_map, robot_pos, robot_fwd):
+        """Ray-casts image pixel (u, v) into grid (col, row) in map frame."""
+        pt = self._project_ground(u, v, cam_pos, R_map, robot_pos, robot_fwd)
+        if pt is None:
+            return None
+        return self._world_to_cell(pt[0], pt[1])
+
+    def _mark_world(self, wx: float, wy: float, value: int):
+        cell = self._world_to_cell(wx, wy)
+        if cell:
+            self._mark(cell[0], cell[1], value)
+
+    def _clear_robot_footprint(self, robot_pos: np.ndarray, radius_m: float = 0.80):
+        """Clear lethal lane cells inside the robot's padded footprint so planner starts cleanly."""
+        center = self._world_to_cell(float(robot_pos[0]), float(robot_pos[1]))
+        if center is None:
+            return
+        cx, cy = center
+        r_cells = int(math.ceil(radius_m / self._res))
+        r_sq = radius_m * radius_m
+        for row in range(max(0, cy - r_cells), min(self._grid_h, cy + r_cells + 1)):
+            wy = self._origin_y + (row + 0.5) * self._res
+            dy = wy - float(robot_pos[1])
+            for col in range(max(0, cx - r_cells), min(self._grid_w, cx + r_cells + 1)):
+                wx = self._origin_x + (col + 0.5) * self._res
+                dx = wx - float(robot_pos[0])
+                if dx * dx + dy * dy <= r_sq:
+                    idx = row * self._grid_w + col
+                    if self._grid[idx] >= 90:
+                        self._grid[idx] = np.int8(-1)
+                        self._lethal_stamp[idx] = 0.0
+
+    def _extend_wall_to_robot(self, pts: list, robot_pos: np.ndarray,
+                              robot_fwd: np.ndarray, robot_left: np.ndarray, side_sign: float):
+        """Extend nearest visible lane wall parallel back to 0.80m ahead of robot."""
+        if not pts:
+            return
+        best = None
+        best_fwd = 1e9
+        for wx, wy in pts:
+            dx = wx - robot_pos[0]
+            dy = wy - robot_pos[1]
+            fwd = dx * robot_fwd[0] + dy * robot_fwd[1]
+            if 0.3 <= fwd < best_fwd:
+                lat = dx * robot_left[0] + dy * robot_left[1]
+                if lat * side_sign >= 0.80:
+                    best_fwd = fwd
+                    best = lat
+        if best is None or best_fwd <= 0.80:
+            return
+
+        fwd_d = 0.80
+        while fwd_d < best_fwd:
+            for lat_off in (0.0, 0.10, 0.20):
+                lat_val = best + side_sign * lat_off
+                wx = robot_pos[0] + fwd_d * robot_fwd[0] + lat_val * robot_left[0]
+                wy = robot_pos[1] + fwd_d * robot_fwd[1] + lat_val * robot_left[1]
+                self._mark_world(wx, wy, 95)
+            fwd_d += self._res
 
     def _mark(self, col, row, value):
         idx = row * self._grid_w + col
-        if value == 100:
-            self._grid[idx]         = np.int8(100)
+        if value >= 30:
+            self._grid[idx] = np.int8(value)
             self._lethal_stamp[idx] = self.get_clock().now().nanoseconds / 1e9
         else:
-            self._grid[idx]         = np.int8(0)
+            self._grid[idx] = np.int8(0)
             self._lethal_stamp[idx] = 0.0
-
-    # ═══════════════════════════════════════════════════════════════════
-    # Image callback
-    # ═══════════════════════════════════════════════════════════════════
 
     def _image_cb(self, msg):
         self._frame_count += 1
@@ -400,93 +311,223 @@ class LaneCostmapNode(Node):
             self.get_logger().warn(f'cv_bridge: {e}')
             return
 
+        res = self._tracker.process_frame(frame)
+        fh, fw = frame.shape[:2]
+        if fw != self._img_w or fh != self._img_h:
+            self._img_w, self._img_h = fw, fh
+            self._fx, self._fy, self._cx, self._cy = compute_pinhole_intrinsics(fw, fh, self._hfov)
+        roi_y = res['roi_y']
+        roi_h = max(1, len(res['left_profile']))
+        left_profile = res['left_profile']
+        right_profile = res['right_profile']
+        valid_rows = res['valid_rows']
+        has_corridor = res['mode'] != 'NO_ROAD' and np.any(valid_rows)
+
+        # Publish shared masks so lane_bev_carrot & lane_detection avoid duplicate inference
         try:
-            cam_tf = self._tf_buf.lookup_transform(
-                'map', 'camera_link', rclpy.time.Time(),
-                timeout=rclpy.duration.Duration(seconds=0.05))
-        except tf2_ros.TransformException as ex:
-            self.get_logger().debug(f'camera_link TF: {ex}')
-            return
+            sem_msg = self._bridge.cv2_to_imgmsg(res['pred'], encoding='mono8')
+            sem_msg.header = msg.header
+            self._semantic_mask_pub.publish(sem_msg)
 
-        t       = cam_tf.transform.translation
-        cam_pos = np.array([t.x, t.y, t.z], dtype=np.float64)
-        R_cam   = _quat_to_rot(cam_tf.transform.rotation)
+            road_mask_msg = self._bridge.cv2_to_imgmsg(res['drivable_surface'], encoding='mono8')
+            road_mask_msg.header = msg.header
+            self._road_mask_pub.publish(road_mask_msg)
+        except Exception:
+            pass
 
+        if has_corridor:
+            try:
+                cam_tf = self._lookup_tf_synced('map', 'camera_link', msg.header.stamp)
+                rob_tf = self._lookup_tf_synced('map', 'base_link', msg.header.stamp)
+            except tf2_ros.TransformException:
+                return
+
+            t = cam_tf.transform.translation
+            cam_pos = np.array([t.x, t.y, t.z], dtype=np.float64)
+            R_cam   = _quat_to_rot(cam_tf.transform.rotation)
+
+            rt = rob_tf.transform.translation
+            robot_pos = np.array([rt.x, rt.y], dtype=np.float64)
+            R_rob     = _quat_to_rot(rob_tf.transform.rotation)
+            fwd_xy = (R_rob @ np.array([1.0, 0.0, 0.0]))[:2]
+            fwd_norm = max(1e-6, float(math.hypot(fwd_xy[0], fwd_xy[1])))
+            robot_fwd = fwd_xy / fwd_norm
+            robot_left = np.array([-robot_fwd[1], robot_fwd[0]], dtype=np.float64)
+
+            step = max(1, roi_h // max(1, self._sample_rows))
+            roi_sample_start = min(roi_h - 1, max(0, res['y_eval_top'] - roi_y))
+            roi_sample_end = min(roi_h, max(roi_sample_start + 1, res['y_eval_bot'] - roi_y))
+
+            left_pts = []
+            right_pts = []
+            for y_roi in range(roi_sample_start, roi_sample_end, step):
+                if not valid_rows[y_roi]:
+                    continue
+                y_full = float(y_roi + roi_y)
+                lx = float(left_profile[y_roi])
+                rx = float(right_profile[y_roi])
+
+                # Skip off-screen clamped image borders so FOV edges don't project a fake V-cone.
+                if lx > 2.0:
+                    for du in range(0, max(4, self._lethal_px // 2), 4):
+                        pt = self._project_ground(lx - du, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
+                        if pt:
+                            self._mark_world(pt[0], pt[1], 95)
+                            if du == 0:
+                                left_pts.append(pt)
+
+                if rx < float(fw - 3):
+                    for du in range(0, max(4, self._lethal_px // 2), 4):
+                        pt = self._project_ground(rx + du, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
+                        if pt:
+                            self._mark_world(pt[0], pt[1], 95)
+                            if du == 0:
+                                right_pts.append(pt)
+
+                # Soft U-shaped interior gradient (0 centerline, 30 mid-shoulder, 65 outer shoulder)
+                if lx > 2.0 and rx < float(fw - 3) and (rx - lx) >= 40.0:
+                    mid_u = 0.5 * (lx + rx)
+                    half_u = 0.5 * (rx - lx)
+                    for frac in (-0.88, -0.62, -0.25, 0.0, 0.25, 0.62, 0.88):
+                        a_f = abs(frac)
+                        cost_v = 0 if a_f <= 0.35 else (30 if a_f <= 0.70 else 65)
+                        u_s = mid_u + frac * half_u
+                        pt = self._project_ground(u_s, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
+                        if pt:
+                            self._mark_world(pt[0], pt[1], cost_v)
+
+            self._extend_wall_to_robot(left_pts, robot_pos, robot_fwd, robot_left, side_sign=1.0)
+            self._extend_wall_to_robot(right_pts, robot_pos, robot_fwd, robot_left, side_sign=-1.0)
+            self._clear_robot_footprint(robot_pos)
+            single_tracks = []
+            mode_label = res['mode']
+        else:
+            # Fallback: still mark visible single lane wall(s) so Nav2 doesn't cross outside.
+            single_tracks = []
+            mode_label = res['mode']
+            roi_bot = res.get('roi_bot', fh - 1)
+            roi_h_eval = max(1, roi_bot - roi_y + 1)
+            ego_road_roi = _extract_ego_road_roi(res['drivable_surface'][roi_y:roi_bot + 1, :])
+            if np.any(ego_road_roi):
+                road_dil = cv2.dilate(ego_road_roi, np.ones((5, 11), np.uint8)) > 0
+                is_mark_roi = res['is_mark'][roi_y:roi_bot + 1, :] & road_dil
+                single_tracks = _extract_marking_tracks(is_mark_roi, fw, roi_h_eval)
+
+            if single_tracks:
+                try:
+                    cam_tf = self._lookup_tf_synced('map', 'camera_link', msg.header.stamp)
+                    rob_tf = self._lookup_tf_synced('map', 'base_link', msg.header.stamp)
+                except tf2_ros.TransformException:
+                    return
+
+                t = cam_tf.transform.translation
+                cam_pos = np.array([t.x, t.y, t.z], dtype=np.float64)
+                R_cam = _quat_to_rot(cam_tf.transform.rotation)
+
+                rt = rob_tf.transform.translation
+                robot_pos = np.array([rt.x, rt.y], dtype=np.float64)
+                R_rob = _quat_to_rot(rob_tf.transform.rotation)
+                fwd_xy = (R_rob @ np.array([1.0, 0.0, 0.0]))[:2]
+                fwd_norm = max(1e-6, float(math.hypot(fwd_xy[0], fwd_xy[1])))
+                robot_fwd = fwd_xy / fwd_norm
+                robot_left = np.array([-robot_fwd[1], robot_fwd[0]], dtype=np.float64)
+
+                left_pts = []
+                right_pts = []
+                for tr in single_tracks:
+                    is_left = tr['x_bot'] < 0.5 * fw
+                    step = max(1, len(tr['ys']) // max(1, self._sample_rows))
+                    for idx_t in range(0, len(tr['ys']), step):
+                        y_full = float(tr['ys'][idx_t] + roi_y)
+                        if is_left:
+                            x_edge = float(tr['x_maxs'][idx_t])
+                            if x_edge <= 2.0:
+                                continue
+                            for du in range(0, max(4, self._lethal_px // 2), 4):
+                                pt = self._project_ground(x_edge - du, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
+                                if pt:
+                                    self._mark_world(pt[0], pt[1], 95)
+                                    if du == 0:
+                                        left_pts.append(pt)
+                        else:
+                            x_edge = float(tr['x_mins'][idx_t])
+                            if x_edge >= float(fw - 3):
+                                continue
+                            for du in range(0, max(4, self._lethal_px // 2), 4):
+                                pt = self._project_ground(x_edge + du, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
+                                if pt:
+                                    self._mark_world(pt[0], pt[1], 95)
+                                    if du == 0:
+                                        right_pts.append(pt)
+
+                self._extend_wall_to_robot(left_pts, robot_pos, robot_fwd, robot_left, side_sign=1.0)
+                self._extend_wall_to_robot(right_pts, robot_pos, robot_fwd, robot_left, side_sign=-1.0)
+                self._clear_robot_footprint(robot_pos)
+                mode_label = 'SINGLE_LANE'
+
+        debug_vis = frame.copy()
+        if has_corridor:
+            corridor_mask = res['corridor_mask'] > 0
+            if np.any(corridor_mask):
+                green_overlay = np.zeros_like(debug_vis)
+                green_overlay[corridor_mask] = (0, 200, 0)
+                blended = cv2.addWeighted(debug_vis, 0.65, green_overlay, 0.35, 0)
+                debug_vis[corridor_mask] = blended[corridor_mask]
+            debug_vis[res['is_mark']] = (255, 255, 0)
+
+            if len(res['pts_l']) >= 2:
+                cv2.polylines(debug_vis, [np.array(res['pts_l'], dtype=np.int32)], False, (255, 255, 0), 2, cv2.LINE_AA)
+            if len(res['pts_r']) >= 2:
+                cv2.polylines(debug_vis, [np.array(res['pts_r'], dtype=np.int32)], False, (255, 255, 0), 2, cv2.LINE_AA)
+        elif single_tracks:
+            debug_vis[res['is_mark']] = (255, 255, 0)
+            for tr in single_tracks:
+                pts_tr = [(int(round(x)), int(round(y + roi_y))) for x, y in zip(tr['x_mids'], tr['ys'])]
+                if len(pts_tr) >= 2:
+                    cv2.polylines(debug_vis, [np.array(pts_tr, dtype=np.int32)], False, (0, 165, 255), 2, cv2.LINE_AA)
+
+        cv2.putText(debug_vis, f'LaneCostmap ({mode_label}) | {self._nn_backend}',
+                    (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
+
+        try:
+            dbg_msg = self._bridge.cv2_to_imgmsg(debug_vis, encoding='bgr8')
+            dbg_msg.header = msg.header
+            self._debug_pub.publish(dbg_msg)
+        except Exception:
+            pass
+
+    def _publish_costmap(self):
+        """Publishes persistent road costmap with safe decay and robot-footprint clearing."""
         try:
             rob_tf = self._tf_buf.lookup_transform(
                 'map', 'base_link', rclpy.time.Time(),
                 timeout=rclpy.duration.Duration(seconds=0.05))
-        except tf2_ros.TransformException as ex:
-            self.get_logger().debug(f'base_link TF: {ex}')
-            return
+            rt = rob_tf.transform.translation
+            self._clear_robot_footprint(
+                np.array([rt.x, rt.y], dtype=np.float64), radius_m=0.80)
+        except tf2_ros.TransformException:
+            pass
 
-        rt        = rob_tf.transform.translation
-        robot_pos = np.array([rt.x, rt.y], dtype=np.float64)
-        R_rob     = _quat_to_rot(rob_tf.transform.rotation)
-        robot_fwd = (R_rob @ np.array([1.0, 0.0, 0.0]))[:2]
-
-        left_fit, right_fit, roi_y, roi_h, fw = self._detect_lines(frame)
-        if left_fit is None and right_fit is None:
-            return
-
-        step           = max(1, roi_h // max(1, self._sample_rows))
-        roi_sample_end = int(roi_h * 0.5)
-
-        for y_roi in range(0, roi_sample_end, step):
-            y_full = float(y_roi + roi_y)
-
-            lx = rx = None
-            if left_fit:
-                m, b = left_fit
-                lx = float(np.clip((y_roi - b) / m, 0.0, fw - 1.0))
-            if right_fit:
-                m, b = right_fit
-                rx = float(np.clip((y_roi - b) / m, 0.0, fw - 1.0))
-
-            # mark walls lethal
-            if lx is not None:
-                for du in range(0, self._lethal_px, 4):
-                    cell = self._project(lx - du, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
-                    if cell: self._mark(cell[0], cell[1], 100)
-
-            if rx is not None:
-                for du in range(0, self._lethal_px, 4):
-                    cell = self._project(rx + du, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
-                    if cell: self._mark(cell[0], cell[1], 100)
-
-            # mark ENTIRE inside as free
-            inner_lx = (lx + self._lethal_px) if lx is not None else max(0.0, rx - 400.0) if rx is not None else 0.0
-            inner_rx = (rx - self._lethal_px) if rx is not None else min(float(fw), lx + 400.0) if lx is not None else float(fw)
-
-            for u in np.arange(inner_lx, inner_rx, 8.0):
-                cell = self._project(u, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
-                if cell: self._mark(cell[0], cell[1], 0)
-
-    # ═══════════════════════════════════════════════════════════════════
-    # Publish (with lethal-cell decay)
-    # ═══════════════════════════════════════════════════════════════════
-
-    def _publish_costmap(self):
         now = self.get_clock().now().nanoseconds / 1e9
         expired = (
-            (self._grid == 100) &
+            (self._grid >= 30) &
             (self._lethal_stamp > 0) &
             ((now - self._lethal_stamp) > self._decay_sec)
         )
-        self._grid[expired]         = np.int8(-1)
+        self._grid[expired] = np.int8(-1)
         self._lethal_stamp[expired] = 0.0
 
-        msg                           = OccupancyGrid()
-        msg.header.stamp              = self.get_clock().now().to_msg()
-        msg.header.frame_id           = 'map'
-        msg.info.resolution           = self._res
-        msg.info.width                = self._grid_w
-        msg.info.height               = self._grid_h
-        msg.info.origin.position.x    = self._origin_x
-        msg.info.origin.position.y    = self._origin_y
-        msg.info.origin.position.z    = 0.0
+        msg = OccupancyGrid()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = 'map'
+        msg.info.resolution = self._res
+        msg.info.width = self._grid_w
+        msg.info.height = self._grid_h
+        msg.info.origin.position.x = self._origin_x
+        msg.info.origin.position.y = self._origin_y
+        msg.info.origin.position.z = 0.0
         msg.info.origin.orientation.w = 1.0
-        msg.data                      = self._grid.tolist()
+        msg.data = self._grid.tolist()
         self._map_pub.publish(msg)
 
 

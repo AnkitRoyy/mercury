@@ -9,7 +9,7 @@ WHY GLOBAL COSTMAP:
   Potholes don't move. Once detected and projected to map coordinates,
   they must persist even after the pothole leaves the camera FOV.
   The global costmap (map frame, persistent) is the right place.
-  Nav2's global planner + DWB local planner both read it → robot
+  Nav2's global planner + MPPI local planner both read it → robot
   avoids potholes from far away AND up close.
 
 DETECTION LOGIC (inverse of lane_costmap _filter_blobs):
@@ -180,16 +180,20 @@ class PotholeCostmapNode(Node):
         self._cx     = self._img_w / 2.0
         self._cy     = self._img_h / 2.0
 
-        # Persistent grid — never decays
+        # Persistent grid with safe decay + 2-frame confirmation
         self._grid = np.full(self._grid_w * self._grid_h, -1, dtype=np.int8)
+        self._lethal_stamp = np.zeros(self._grid_w * self._grid_h, dtype=np.float64)
+        self._decay_sec = 25.0
 
         # ── ID-based pothole tracking ────────────────────────────────────────
-        # id -> (cx_m, cy_m).  Assigned once, permanent for the run.
-        # A pothole only ever gets ONE entry here and ONE costmap mark.
         self._potholes = {}
+        self._pothole_last_seen = {}
+        self._candidates = []
         self._next_pothole_id = 0
         self._pothole_count = 0
         self._frame_count   = 0
+        self._last_road_mask = None
+        self._last_road_mask_stamp = 0.0
 
         # ── TF ───────────────────────────────────────────────────────────────
         self._tf_buf = tf2_ros.Buffer()
@@ -214,6 +218,8 @@ class PotholeCostmapNode(Node):
 
         self.create_subscription(
             Image, '/camera/image_raw', self._image_cb, sensor_qos)
+        self.create_subscription(
+            Image, '/perception/road_mask', self._road_mask_cb, sensor_qos)
 
         self.create_timer(1.0 / rate, self._publish_costmap)
 
@@ -359,6 +365,25 @@ class PotholeCostmapNode(Node):
     # Mark a filled circle of lethal cells on the persistent grid
     # ═══════════════════════════════════════════════════════════════════
 
+    def _road_mask_cb(self, msg: Image):
+        try:
+            self._last_road_mask = self._bridge.imgmsg_to_cv2(msg, desired_encoding='mono8')
+            self._last_road_mask_stamp = self.get_clock().now().nanoseconds / 1e9
+        except Exception:
+            pass
+
+    def _lookup_tf_synced(self, target_frame: str, source_frame: str, stamp_msg):
+        if stamp_msg is not None and (stamp_msg.sec > 0 or stamp_msg.nanosec > 0):
+            try:
+                return self._tf_buf.lookup_transform(
+                    target_frame, source_frame, rclpy.time.Time.from_msg(stamp_msg),
+                    timeout=rclpy.duration.Duration(seconds=0.05))
+            except tf2_ros.TransformException:
+                pass
+        return self._tf_buf.lookup_transform(
+            target_frame, source_frame, rclpy.time.Time(),
+            timeout=rclpy.duration.Duration(seconds=0.05))
+
     def _mark_circle(self, cx_m, cy_m, radius_m):
         """Mark all grid cells within radius_m of (cx_m, cy_m) as lethal."""
         r_cells = int(math.ceil(radius_m / self._res))
@@ -366,6 +391,7 @@ class PotholeCostmapNode(Node):
         cx_cell = int((cx_m - self._origin_x) / self._res)
         cy_cell = int((cy_m - self._origin_y) / self._res)
 
+        now_sec = self.get_clock().now().nanoseconds / 1e9
         marked = 0
         for dr in range(-r_cells, r_cells + 1):
             for dc in range(-r_cells, r_cells + 1):
@@ -374,7 +400,9 @@ class PotholeCostmapNode(Node):
                 col = cx_cell + dc
                 row = cy_cell + dr
                 if 0 <= col < self._grid_w and 0 <= row < self._grid_h:
-                    self._grid[row * self._grid_w + col] = np.int8(100)
+                    idx = row * self._grid_w + col
+                    self._grid[idx] = np.int8(100)
+                    self._lethal_stamp[idx] = now_sec
                     marked += 1
 
         return marked
@@ -404,11 +432,9 @@ class PotholeCostmapNode(Node):
             self.get_logger().warn(f'cv_bridge: {e}')
             return
 
-        # ── TF lookups ────────────────────────────────────────────────────────
+        # ── TF lookups (synced to image capture timestamp) ────────────────────
         try:
-            cam_tf = self._tf_buf.lookup_transform(
-                'map', 'camera_link', rclpy.time.Time(),
-                timeout=rclpy.duration.Duration(seconds=0.05))
+            cam_tf = self._lookup_tf_synced('map', 'camera_link', msg.header.stamp)
         except tf2_ros.TransformException as ex:
             self.get_logger().debug(f'camera_link TF: {ex}')
             return
@@ -418,9 +444,7 @@ class PotholeCostmapNode(Node):
         R_cam   = _quat_to_rot(cam_tf.transform.rotation)
 
         try:
-            rob_tf = self._tf_buf.lookup_transform(
-                'map', 'base_link', rclpy.time.Time(),
-                timeout=rclpy.duration.Duration(seconds=0.05))
+            rob_tf = self._lookup_tf_synced('map', 'base_link', msg.header.stamp)
         except tf2_ros.TransformException as ex:
             self.get_logger().debug(f'base_link TF: {ex}')
             return
@@ -435,9 +459,24 @@ class PotholeCostmapNode(Node):
         if not potholes:
             return
 
+        now_sec = self.get_clock().now().nanoseconds / 1e9
+        self._candidates = [c for c in self._candidates if (now_sec - c['last_seen']) < 2.5]
+        road_mask = None
+        if self._last_road_mask is not None and (now_sec - self._last_road_mask_stamp) < 1.5:
+            road_mask = self._last_road_mask
+
         for ph in potholes:
             # Project centroid to ground
             cu, cv_coord = ph['centroid_uv']
+            if road_mask is not None:
+                rm_h, rm_w = road_mask.shape[:2]
+                rx_u = int(np.clip(round(cu * rm_w / max(1, frame.shape[1])), 0, rm_w - 1))
+                ry_v = int(np.clip(round(cv_coord * rm_h / max(1, frame.shape[0])), 0, rm_h - 1))
+                # Use a surrounding road-context box so a pothole segmented as a non-road "hole" inside road still passes
+                patch = road_mask[max(0, ry_v - 28):min(rm_h, ry_v + 29), max(0, rx_u - 40):min(rm_w, rx_u + 41)]
+                if np.count_nonzero(patch) < 20:
+                    continue
+
             center_gnd = self._pixel_to_ground(
                 cu, cv_coord, cam_pos, R_cam, robot_pos, robot_fwd)
             if center_gnd is None:
@@ -445,11 +484,29 @@ class PotholeCostmapNode(Node):
 
             cx_m, cy_m = center_gnd
 
-            # ── Already tracked? Skip entirely — no re-mark, no log ───────────
-            if self._find_matching_id(cx_m, cy_m) is not None:
+            # ── Already tracked? Refresh timestamp and skip re-marking ────────
+            existing_id = self._find_matching_id(cx_m, cy_m)
+            if existing_id is not None:
+                self._pothole_last_seen[existing_id] = now_sec
                 continue
 
-            # ── New pothole — estimate radius from contour projections ────────
+            # ── Require 2-frame confirmation before permanent costmap marking ─
+            cand_match = None
+            for c in self._candidates:
+                if math.hypot(cx_m - c['pos'][0], cy_m - c['pos'][1]) < self._dedup_radius_m:
+                    cand_match = c
+                    break
+            if cand_match is None:
+                self._candidates.append({'pos': (cx_m, cy_m), 'hits': 1, 'last_seen': now_sec})
+                continue
+            cand_match['hits'] += 1
+            cand_match['pos'] = (cx_m, cy_m)
+            cand_match['last_seen'] = now_sec
+            if cand_match['hits'] < 2:
+                continue
+            self._candidates.remove(cand_match)
+
+            # ── Confirmed pothole — estimate radius from contour projections ──
             projected_dists = []
             for (u, v) in ph['contour_uvs']:
                 gnd = self._pixel_to_ground(
@@ -470,10 +527,11 @@ class PotholeCostmapNode(Node):
             r_final = float(np.clip(r_estimated, self._min_r, self._max_r))
             r_final += self._inflation_pad
 
-            # ── Assign permanent ID, mark on persistent grid ONE TIME ──────────
+            # ── Assign ID and mark on costmap ─────────────────────────────────
             pothole_id = self._next_pothole_id
             self._next_pothole_id += 1
             self._potholes[pothole_id] = (cx_m, cy_m)
+            self._pothole_last_seen[pothole_id] = now_sec
 
             cells_marked = self._mark_circle(cx_m, cy_m, r_final)
             self._pothole_count += 1
@@ -491,6 +549,23 @@ class PotholeCostmapNode(Node):
     # ═══════════════════════════════════════════════════════════════════
 
     def _publish_costmap(self):
+        now_sec = self.get_clock().now().nanoseconds / 1e9
+        expired = (
+            (self._grid == 100) &
+            (self._lethal_stamp > 0) &
+            ((now_sec - self._lethal_stamp) > self._decay_sec)
+        )
+        if np.any(expired):
+            self._grid[expired] = np.int8(-1)
+            self._lethal_stamp[expired] = 0.0
+            stale_ids = [
+                pid for pid, ts in self._pothole_last_seen.items()
+                if (now_sec - ts) > self._decay_sec
+            ]
+            for pid in stale_ids:
+                self._potholes.pop(pid, None)
+                self._pothole_last_seen.pop(pid, None)
+
         msg                           = OccupancyGrid()
         msg.header.stamp              = self.get_clock().now().to_msg()
         msg.header.frame_id           = 'map'

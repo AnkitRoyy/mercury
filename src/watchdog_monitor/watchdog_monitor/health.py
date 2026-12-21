@@ -41,7 +41,7 @@ except ImportError:
 FIX_HINTS: dict[str, str] = {
     '/slam_toolbox': 'Check slam_toolbox installation: sudo apt install ros-$ROS_DISTRO-slam-toolbox',
     '/ekf_filter_node': 'Check robot_localization pkg and ekf.yaml topic names',
-    '/controller_server': 'Check nav2_params.yaml and DWB critic config',
+    '/controller_server': 'Check nav2_params.yaml and MPPI critic config',
     '/planner_server': 'Verify global_costmap.yaml and map availability',
     '/bt_navigator': 'Check BT XML file path in nav2_params.yaml',
     '/robot_state_publisher': 'Verify xacro file path is correct',

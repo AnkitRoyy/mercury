@@ -1,147 +1,298 @@
 # mercury
 
-Official repository for ICMTC UGVC-2026
+Official repo for ICMTC UGVC-2026 (`humble` branch — Ubuntu 22.04 / ROS 2 Humble).
 
 ## Prerequisites
 
-- Ubuntu 24.04
-- ROS 2 Jazzy
-- colcon
-- rosdep
-- Docker (optional)
+- Ubuntu 22.04 LTS
+- ROS 2 Humble
+- Python 3.10
+- `colcon` and `rosdep`
+- Optional: Node.js/npm (for the web GUI in `communication/base/gui`), `kitty` (for `run.sh` / `turret.sh`)
+
+> `src/rplidar_ros` in this repo is a ROS 1 (`catkin`) package. Skip it when building with `colcon` and install `ros-humble-rplidar-ros` from apt instead.
 
 ---
 
-## First-Time Setup (Fresh Clone)
+## Installation
 
-This repository is already a ROS 2 workspace.
+### 1. Install ROS 2 Humble (skip if already installed)
 
 ```bash
-# Clone workspace
-git clone <repo-url>
-cd mercury
+# locale
+sudo apt update && sudo apt install -y locales
+sudo locale-gen en_US en_US.UTF-8
+sudo update-locale LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8
+export LANG=en_US.UTF-8
 
-# Source ROS
-source /opt/ros/jazzy/setup.bash
+# repo setup
+sudo apt install -y software-properties-common curl gnupg
+sudo add-apt-repository -y universe
+sudo curl -sSL https://raw.githubusercontent.com/ros/rosdistro/master/ros.key \
+  -o /usr/share/keyrings/ros-archive-keyring.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] http://packages.ros.org/ros2/ubuntu $(. /etc/os-release && echo $UBUNTU_CODENAME) main" \
+  | sudo tee /etc/apt/sources.list.d/ros2.list > /dev/null
 
-# Install dependencies
-rosdep install --from-paths src --ignore-src -r -y
-pip install opencv-python numpy psutil --break-system-packages
+# install
+sudo apt update && sudo apt upgrade -y
+sudo apt install -y ros-humble-desktop
+source /opt/ros/humble/setup.bash
+```
 
-# Build workspace
-colcon build
+### 2. System tools & ROS 2 dependencies
 
-# Source workspace
+```bash
+# build tools and system utilities
+sudo apt install -y \
+  git build-essential \
+  python3-colcon-common-extensions python3-rosdep python3-vcstool \
+  python3-pip python3-venv python3-tk v4l-utils
+
+# init rosdep (only needed once)
+sudo rosdep init || true
+rosdep update
+
+# navigation, slam, localization
+sudo apt install -y \
+  ros-humble-navigation2 ros-humble-nav2-bringup \
+  ros-humble-slam-toolbox ros-humble-robot-localization
+
+# description, tf, ros2_control
+sudo apt install -y \
+  ros-humble-robot-state-publisher ros-humble-joint-state-publisher \
+  ros-humble-xacro ros-humble-tf2-ros ros-humble-tf-transformations \
+  ros-humble-ros2-control ros-humble-ros2-controllers \
+  ros-humble-controller-manager
+
+# vision & rviz
+sudo apt install -y \
+  ros-humble-cv-bridge ros-humble-vision-opencv \
+  ros-humble-image-transport ros-humble-rviz2
+
+# gazebo simulation
+sudo apt install -y \
+  ros-humble-ros-gz ros-humble-ros-gz-sim ros-humble-ros-gz-bridge
+
+# real hardware drivers
+sudo apt install -y \
+  ros-humble-usb-cam ros-humble-nmea-navsat-driver \
+  ros-humble-realsense2-camera ros-humble-rplidar-ros
+```
+
+### 3. Clone & build workspace
+
+```bash
+# clone humble branch
+git clone -b humble https://github.com/AnkitRoyy/mercury.git ~/mercury
+cd ~/mercury
+
+# create venv with access to ROS 2 system packages
+python3 -m venv ~/mercury_venv --system-site-packages
+source ~/mercury_venv/bin/activate
+pip install --upgrade pip
+pip install -r requirements.txt
+
+# install remaining package.xml deps and build
+source /opt/ros/humble/setup.bash
+rosdep install --from-paths src --ignore-src -r -y --skip-keys="rplidar_ros"
+colcon build --symlink-install --packages-skip rplidar_ros
 source install/setup.bash
 ```
 
----
-
-## Python Virtual Environment Setup
-
-Some packages (e.g., turret vision) require Python dependencies that must be installed in a virtual environment alongside ROS 2.
+### 4. Add to `~/.bashrc`
 
 ```bash
-# Create venv — allow access to ROS 2 system packages
-python3 -m venv ~/mercury_venv --system-site-packages
+# ROS 2 Humble
+source /opt/ros/humble/setup.bash
 
-# Activate
-source ~/mercury_venv/bin/activate
-
-# Install Python dependencies
-pip install -r requirements.txt
-```
-
-Add activation to your `~/.bashrc` so it persists across terminals:
-
-```bash
-echo "source ~/mercury_venv/bin/activate" >> ~/.bashrc
-source ~/.bashrc
-```
-
-> **Note:** Always activate the venv before running any turret vision or perception nodes. The `--system-site-packages` flag ensures ROS 2 Python packages (`rclpy`, etc.) remain accessible inside the venv.
-
----
-
-## Environment Setup
-
-Add this to your `~/.bashrc` or `~/.zshrc`:
-
-```bash
-# ROS
-source /opt/ros/jazzy/setup.bash
-
-# Workspace
+# workspace
 source ~/mercury/install/setup.bash
 
-# Gazebo resource path
-export GZ_SIM_RESOURCE_PATH=$(ros2 pkg prefix simulation)/share/simulation/models:$GZ_SIM_RESOURCE_PATH
-
-# Gazebo system plugins
-export GZ_SIM_SYSTEM_PLUGIN_PATH=/opt/ros/jazzy/lib
-
-# Python venv
+# python venv (keep active for perception, turret_vision, hardware, comms)
 source ~/mercury_venv/bin/activate
-```
 
-Apply:
+# gazebo paths
+export GZ_SIM_RESOURCE_PATH="$(ros2 pkg prefix simulation 2>/dev/null)/share/simulation/models:$GZ_SIM_RESOURCE_PATH"
+export GZ_SIM_SYSTEM_PLUGIN_PATH="/opt/ros/humble/lib"
+```
 
 ```bash
 source ~/.bashrc
 ```
 
----
-
-## Running with Docker
+### 5. Serial permissions (real hardware)
 
 ```bash
-sudo docker compose build
-sudo docker compose run ros
+# log out and back in after this
+sudo usermod -aG dialout $USER
+
+# check connected device paths
+ls -l /dev/serial/by-id/
+```
+
+### 6. Web GUI deps (optional)
+
+```bash
+sudo apt install -y nodejs npm
+cd ~/mercury/communication/base/gui
+npm install
 ```
 
 ---
 
-## Running Simulation
+## Running
+
+### Simulation
 
 ```bash
-cd mercury
+cd ~/mercury
+source /opt/ros/humble/setup.bash
 source install/setup.bash
-colcon build
 ros2 launch bringup bringup_sim.launch.py
 ```
 
----
-
-## Monitoring Stack (`watchdog_monitor`)
-
-A non-intrusive ROS 2 monitoring and observability package for the Mercury robot.
-
-### Nodes
-
-| Node | Publishes | Rate | Description |
-|------|-----------|------|-------------|
-| `health` | `/system_status`, `/system_alerts` | 2s | Merged system monitor + watchdog (tracks nodes, topics, TF) |
-| `waypoints` | `/waypoint_reached`, `/waypoint_status` | 10Hz / 1Hz | Detects arrival at predefined waypoints |
-| `dashboard` | — | 1Hz | Live terminal dashboard (optional) |
-
-### Launching the Monitoring Stack
+### Real Hardware
 
 ```bash
-# Full monitoring stack (health + waypoints)
+# default bringup
+ros2 launch bringup bringup_real.launch.py
+
+# test using a recorded video instead of usb_cam
+ros2 launch bringup bringup_real.launch.py video_path:=/path/to/video.mp4 video_loop:=true
+
+# other useful args
+ros2 launch bringup bringup_real.launch.py swap_motors:=true show_telemetry:=false camera_hfov:=1.688
+```
+
+### Monitoring (`watchdog_monitor`)
+
+```bash
+# health + waypoints
 ros2 launch watchdog_monitor watchdog.launch.py
 
-# With terminal dashboard
+# with terminal dashboard
 ros2 launch watchdog_monitor watchdog.launch.py dashboard:=true
 
-# Standalone dashboard only
+# standalone dashboard or telemetry GUI
 ros2 launch watchdog_monitor dashboard.launch.py
+ros2 run watchdog_monitor telemetry_window
+```
+
+### Turret Vision (Face Detection)
+
+Start `watchdog_monitor` first so waypoint events trigger the task.
+
+```bash
+# terminal 1
+ros2 launch watchdog_monitor watchdog.launch.py
+
+# terminal 2 (lighting: super_cloudy, cloudy, partly_cloudy, sunny, very_bright, super_bright)
+ros2 launch turret_vision turret_vision.launch.py \
+  target_image:=$HOME/mercury/data/target.jpg \
+  camera_device:=/dev/video4 \
+  lighting_condition:=partly_cloudy
+
+# if running scanner/turret/trigger manually
+ros2 run turret_vision scanner --ros-args --params-file src/turret_vision/config/vision_params.yaml
+ros2 run turret_vision turret  --ros-args --params-file src/turret_vision/config/vision_params.yaml
+ros2 run turret_vision trigger --ros-args --params-file src/turret_vision/config/vision_params.yaml
+```
+
+### Mission Stack
+
+```bash
+# runs mission_setup, then watchdog + turret_vision + waypoint_sender
+ros2 launch mission mission.launch.py
+```
+
+### Perception
+
+```bash
+ros2 launch perception perception.launch.py use_sim_time:=true
+
+# also enable legacy Hough lane_detection node
+ros2 launch perception perception.launch.py use_sim_time:=true enable_lane_detection:=true
+
+# BEV carrot chasing node
+ros2 run perception lane_bev_carrot
+
+# interactive OpenVINO / HSV tuner
+python3 ~/mercury/carrot_tuner.py
+```
+
+### Ground Station Comms
+
+Set `ROVER_IP` and `BASE_IP` in `mercury.env`, then:
+
+```bash
+# rover side
+python3 communication/rover/rover_logger.py &
+python3 communication/rover/rover_bridge.py --gcs-ip <BASE_IP> --log-dir "$HOME/robot_logs"
+
+# base station side
+./scripts/base_comms.sh
+```
+
+> `run.sh`, `turret.sh`, and `scripts/rover_comms.sh` still point to `/opt/ros/jazzy/setup.zsh` (and `kitty`). Update those paths to Humble before running them directly.
+
+---
+
+## Common Commands
+
+### Send a Navigation Goal (`map` frame)
+
+```bash
+ros2 topic pub --once /final_goal geometry_msgs/msg/PoseStamped \
+  "{header: {frame_id: map}, pose: {position: {x: 24.5, y: -22.4}, orientation: {w: 1.0}}}"
+```
+
+`orientation: {w: 1.0}` uses zero yaw. For a specific yaw θ (radians): `w = cos(θ/2)`, `z = sin(θ/2)`.
+
+### Send a GPS Goal (real hardware)
+
+```bash
+# planner picks approach angle
+ros2 run mission send_gps_goal --lat 28.75321 --lon 77.11765
+
+# with heading (degrees, 0 = North clockwise)
+ros2 run mission send_gps_goal --lat 28.75321 --lon 77.11765 --heading 90
+
+# convert mission_params.yaml waypoints to lat/lon
+ros2 run mission map_to_gps
+```
+
+### Manual Turret & Task Triggers
+
+```bash
+# pan / tilt / laser
+ros2 topic pub --once /pan_deg std_msgs/msg/Float32 "{data: 30.0}"
+ros2 topic pub --once /tilt_deg std_msgs/msg/Float32 "{data: 15.0}"
+ros2 topic pub --once /laser_fire std_msgs/msg/Bool "{data: true}"
+
+# fake waypoint event
+ros2 topic pub --once /waypoint_reached std_msgs/msg/String \
+  '{"data": "{\"event\": \"waypoint_reached\", \"waypoint\": {\"name\": \"WP-2\", \"index\": 2}}"}'
+
+# start face detection directly
+ros2 topic pub --once /start std_msgs/msg/Bool "{data: true}"
+```
+
+### Quick Debug
+
+```bash
+ros2 node list
+ros2 topic list
+ros2 topic hz /scan /camera/image_raw /odometry/filtered /gps
+ros2 run tf2_tools view_frames
+v4l2-ctl --list-devices
+ros2 run logger logger_node
 ```
 
 ---
 
-## Waypoint Configuration
+## Waypoints Config
 
-Edit `config/watchdog_params.yaml` (or override via launch):
+Edit `src/watchdog_monitor/config/watchdog_params.yaml`:
 
 ```yaml
 waypoints:
@@ -153,117 +304,47 @@ waypoints:
     arrival_radius: 0.5
 ```
 
-> **Note:** `spawn_x` and `spawn_y` must match the robot's spawn position in the world. Waypoints are specified in world coordinates — the node automatically offsets odometry by the spawn position.
+`spawn_x`/`spawn_y` need to match the robot's spawn pose in the world.
 
 ---
 
-## Turret Vision (Face Detection Task)
-
-> **Prerequisite:** The monitoring stack must be running before launching turret vision. It provides the waypoint events that trigger the task.
-
-**Terminal 1 — start monitoring stack:**
-
-```bash
-ros2 launch watchdog_monitor watchdog.launch.py
-```
-
-**Terminal 2 — launch turret vision:**
-
-```bash
-ros2 launch turret_vision turret_vision.launch.py target_image:=/path/to/face.jpg
-```
-
-*Replace the `target_image` path with the absolute path to your target face image.*
-
-### Turret Vision Nodes
-
-| Node | Subscribes | Publishes | Description |
-|------|------------|-----------|-------------|
-| `recognition` | `/camera/image_raw`, `/capture_request` | `/match_found`, `/horizontal_error`, `/vertical_error` | InsightFace inference |
-| `scanner` | `/start`, `/match_found`, `/horizontal_error`, `/vertical_error` | `/capture_request`, `/pan_deg`, `/tilt_deg`, `/laser_fire`, `/complete` | 21-position scan state machine |
-| `turret` | `/pan_deg`, `/tilt_deg`, `/laser_fire` | `/turret_controller/commands` (sim) or serial (real) | Unified turret interface (auto-detects sim vs real) |
-| `trigger` | `/waypoint_reached`, `/complete` | `/start`, `/done`, `/cmd_vel` | WP-2 listener, starts task, stops robot |
-
----
-
-## Topics
+## Key Topics
 
 | Topic | Type | Publisher |
-|-------|------|-----------|
+|---|---|---|
 | `/system_status` | `std_msgs/String` (JSON) | `health` |
 | `/system_alerts` | `std_msgs/String` (JSON) | `health` |
 | `/waypoint_reached` | `std_msgs/String` (JSON) | `waypoints` |
 | `/waypoint_status` | `std_msgs/String` (JSON) | `waypoints` |
-| `/final_goal` | `geometry_msgs/PoseStamped` | External / operator |
+| `/final_goal` | `geometry_msgs/PoseStamped` | External / `send_gps_goal` |
 | `/start` | `std_msgs/Bool` | `trigger` |
 | `/complete` | `std_msgs/Bool` | `scanner` |
 | `/done` | `std_msgs/Bool` | `trigger` |
 | `/match_found` | `std_msgs/Bool` | `recognition` |
 | `/capture_request` | `std_msgs/Bool` | `scanner` |
-| `/pan_deg` | `std_msgs/Float32` | `scanner` |
-| `/tilt_deg` | `std_msgs/Float32` | `scanner` |
+| `/pan_deg`, `/tilt_deg` | `std_msgs/Float32` | `scanner` |
 | `/laser_fire` | `std_msgs/Bool` | `scanner` |
-| `/horizontal_error` | `std_msgs/Float32` | `recognition` |
-| `/vertical_error` | `std_msgs/Float32` | `recognition` |
+| `/horizontal_error`, `/vertical_error` | `std_msgs/Float32` | `recognition` |
 
 ---
 
-## Sending Navigation Goal
+## Package Structure
 
-Publish a goal directly to the navigation stack:
-
-```bash
-ros2 topic pub --once /final_goal geometry_msgs/msg/PoseStamped \
-  "{header: {frame_id: map}, pose: {position: {x: <X>, y: <Y>}, orientation: {w: 1.0}}}"
-```
-
-Replace `<X>` and `<Y>` with target world coordinates (in metres, `map` frame).
-
-**Example — drive to (24.5, −22.4):**
-
-```bash
-ros2 topic pub --once /final_goal geometry_msgs/msg/PoseStamped \
-  "{header: {frame_id: map}, pose: {position: {x: 24.5, y: -22.4}, orientation: {w: 1.0}}}"
-```
-
-> **`orientation: {w: 1.0}`** sets a neutral (zero-yaw) heading.  
-> The planner determines the actual approach angle automatically.  
-> To command a specific heading, use the quaternion formula:  
-> `w = cos(θ/2)`, `z = sin(θ/2)` where θ is yaw in radians  
-> (e.g., 90° → `z: 0.707, w: 0.707`).
-
----
-
-## Manual Turret Control
-
-To manually move the turret, publish angles directly:
-
-```bash
-# Pan left 30 degrees
-ros2 topic pub --once /pan_deg std_msgs/msg/Float32 "{data: 30.0}"
-
-# Tilt up 15 degrees
-ros2 topic pub --once /tilt_deg std_msgs/msg/Float32 "{data: 15.0}"
-
-# Fire laser
-ros2 topic pub --once /laser_fire std_msgs/msg/Bool "{data: true}"
-```
-
----
-
-## Manually Trigger a Waypoint Event
-
-```bash
-ros2 topic pub --once /waypoint_reached std_msgs/msg/String \
-  '{"data": "{\"event\": \"waypoint_reached\", \"waypoint\": {\"name\": \"WP-2\", \"index\": 2}}"}'
-```
-
----
-
-## Manually Start Face Detection Task
-
-```bash
-ros2 topic pub --once /start std_msgs/msg/Bool "{data: true}"
+```text
+src/
+├── bringup/           # sim & real launch files, twist_to_stamped
+├── control/           # C++ control interfaces
+├── description/       # URDF/xacro and controller configs
+├── hardware/          # ESP32-S3, wheel odom, video cam, hardware.launch.py
+├── localization/      # dual EKF, navsat_transform, slam_toolbox
+├── logger/            # telemetry & system logger
+├── mission/           # mission_setup, waypoint_sender, GPS goal tools
+├── perception/        # lane costmap, BEV carrot chasing, pothole costmap
+├── planning/          # Nav2 configs and BT XMLs
+├── rplidar_ros/       # ROS 1 catkin package (skip in colcon build)
+├── simulation/        # Gazebo world, track models, gps_relay
+├── turret_vision/     # InsightFace recognition, scanner, turret, trigger
+└── watchdog_monitor/  # health, waypoints, dashboard, telemetry_window
 ```
 
 ---
@@ -272,23 +353,15 @@ ros2 topic pub --once /start std_msgs/msg/Bool "{data: true}"
 
 ```bash
 rm -rf build/ install/ log/
-colcon build
+colcon build --symlink-install --packages-skip rplidar_ros
+source install/setup.bash
 ```
 
----
+## Quick Fixes
 
-## Package Structure
-
-```
-src/
-├── bringup/           # Launch files for sim/real
-├── control/           # C++ control interfaces
-├── description/       # URDF robot description
-├── hardware/          # Real hardware drivers (LiDAR, IMU)
-├── localization/      # EKF + SLAM
-├── logger/            # Data logging
-├── perception/        # Lane detection, costmaps, potholes
-├── planning/          # Nav2 configuration
-├── simulation/        # Gazebo world and models
-├── turret_vision/     # Face detection + turret control
-└── watchdog_monitor/  # System monitoring + waypoints
+- **`rplidar_ros` catkin error** → pass `--packages-skip rplidar_ros` and install `ros-humble-rplidar-ros`.
+- **`cv_bridge` / NumPy crash** → make sure `numpy==1.26.4` is installed inside `~/mercury_venv`.
+- **Missing `tf_transformations` / `transforms3d`** → `sudo apt install ros-humble-tf-transformations` and `pip install transforms3d`.
+- **Missing `openvino` / `onnxruntime` / `insightface`** → activate `~/mercury_venv` and run `pip install -r requirements.txt`.
+- **Missing `tkinter` or `v4l2-ctl`** → `sudo apt install python3-tk v4l-utils`.
+- **Serial permission denied** → `sudo usermod -aG dialout $USER`, then log out and back in.
