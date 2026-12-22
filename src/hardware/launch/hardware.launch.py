@@ -1,5 +1,8 @@
+import os
+
+from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import ExecuteProcess, TimerAction, DeclareLaunchArgument
+from launch.actions import ExecuteProcess, TimerAction, DeclareLaunchArgument, SetEnvironmentVariable
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, EqualsSubstitution, NotEqualsSubstitution
 from launch_ros.actions import Node
@@ -48,6 +51,13 @@ POST_CTRLS = [
 
 def generate_launch_description():
 
+    # Large shared-memory segment so camera images aren't dropped (see config/fastdds.xml).
+    # Must come before any node; an already-exported profile takes precedence.
+    fastdds_profile = SetEnvironmentVariable(
+        'FASTRTPS_DEFAULT_PROFILES_FILE',
+        os.environ.get('FASTRTPS_DEFAULT_PROFILES_FILE') or
+        os.path.join(get_package_share_directory('hardware'), 'config', 'fastdds.xml'),
+    )
 
     video_device_arg = DeclareLaunchArgument('video_device', default_value=CAM_DEVICE)
     video_device     = LaunchConfiguration('video_device')
@@ -243,6 +253,7 @@ def generate_launch_description():
     )
 
     return LaunchDescription([
+        fastdds_profile,
         video_device_arg,
         video_path_arg,
         video_loop_arg,
