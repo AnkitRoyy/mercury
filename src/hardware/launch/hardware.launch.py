@@ -25,7 +25,7 @@ REALSENSE_SERIAL = ''
 #   backlight_compensation   : 0–7               (default=0)
 #   power_line_frequency     : 0=off,1=50Hz,2=60Hz (default=1)
 
-CAM_DEVICE  = '/dev/video8'
+CAM_DEVICE  = '/dev/video0'
 CAM_WIDTH   = 640
 CAM_HEIGHT  = 480
 CAM_FPS     = 30
@@ -181,7 +181,8 @@ def generate_launch_description():
             'gyro_fps':           200,
             'accel_fps':          200,
         }],
-        remappings=[('/camera/realsense2_camera/imu', '/imu')],
+        remappings=[('/camera/realsense2_camera/imu', '/imu'),
+                    ('~/imu', '/imu')],   # realsense-ros 4.5x publishes on ~/imu
     )
 
     esp32_s3 = Node(
@@ -193,6 +194,7 @@ def generate_launch_description():
             'wheel_radius':     0.16,
             'wheel_separation': 0.54,
             'max_wheel_rpm':    240.0,
+            'max_angular_vel':  0.25,   # keep in sync with nav2 max_vel_theta
             'serial_port':      LaunchConfiguration('esp32_s3_serial_port'),
             'serial_baud':      115200,
             'enable_serial':    True,
@@ -227,6 +229,19 @@ def generate_launch_description():
     )
 
 
+    # Removes RealSense gyro bias and zeroes yaw rate while idle -> /imu/filtered
+    # (prevents the EKF from slowly spinning base_link when the robot is parked).
+    imu_bias_filter = Node(
+        package='hardware',
+        executable='imu_bias_filter_node.py',
+        name='imu_bias_filter_node',
+        output='screen',
+        parameters=[{
+            'input_topic':  '/imu',
+            'output_topic': '/imu/filtered',
+        }],
+    )
+
     return LaunchDescription([
         video_device_arg,
         video_path_arg,
@@ -244,5 +259,6 @@ def generate_launch_description():
         esp32_s3,
         odom,
         gps_serial_port_arg, gps,
-        realsense
+        realsense,
+        imu_bias_filter,
     ])

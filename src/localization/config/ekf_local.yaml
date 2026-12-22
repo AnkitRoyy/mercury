@@ -38,7 +38,7 @@ ekf_filter_node_odom:
     odom0_relative:     false
 
     # ── Source 1: IMU (/imu from RealSense D455 BMI085) ───────────────────────
-    imu0: /imu
+    imu0: /imu/filtered          # bias-corrected + zeroed when idle (imu_bias_filter_node)
     imu0_config: [false, false, false,
                   false, false, false,
                   false, false, false,

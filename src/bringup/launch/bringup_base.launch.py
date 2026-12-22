@@ -103,6 +103,7 @@ def generate_launch_description():
             'image_height':          480,
             'min_proj_m':            0.3,
             'max_proj_m':            5.0,
+            'min_carrot_dist_m':     2.0,
             'max_carrot_dist_m':     3.5,
             'safe_cost_max':         50,
             'obstacle_min_range':    0.50,

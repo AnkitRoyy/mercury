@@ -39,7 +39,7 @@ ekf_filter_node_map:
 
     # ── Source 1: IMU (/imu from RealSense D455 BMI085) ───────────────────────
     # Angular velocity (gyro: vroll, vpitch, vyaw)
-    imu0: /imu
+    imu0: /imu/filtered          # bias-corrected + zeroed when idle (imu_bias_filter_node)
     imu0_config: [false, false, false,
                   false, false, false,   # RealSense D455 outputs raw gyro/accel (orientation=0)
                   false, false, false,

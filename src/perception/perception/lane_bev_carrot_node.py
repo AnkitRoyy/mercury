@@ -139,6 +139,7 @@ class LaneBevCarrotNode(Node):
         self.declare_parameter('image_height',           480)
         self.declare_parameter('min_proj_m',             0.3)
         self.declare_parameter('max_proj_m',             5.0)
+        self.declare_parameter('min_carrot_dist_m',      2.5)
         self.declare_parameter('max_carrot_dist_m',      3.5)
         self.declare_parameter('roi_top_frac',           0.35)
         self.declare_parameter('white_v_min',            170)
@@ -157,6 +158,10 @@ class LaneBevCarrotNode(Node):
         self.declare_parameter('fallback_dists_m',       [1.0, 0.75, 1.5])
         self.declare_parameter('fallback_laterals_m',    [0.0, -0.25, 0.25, -0.5, 0.5])
         self.declare_parameter('straight_ahead_dist_m',  0.75)
+        # Avoidance hysteresis: stay in avoid mode until the obstacle has been out of a
+        # wider corridor (measured along the heading frozen at avoid entry) for this long.
+        self.declare_parameter('avoid_exit_clear_sec',   1.0)
+        self.declare_parameter('avoid_exit_half_w',      1.0)
 
         p = lambda n: self.get_parameter(n).value
         self._carrot_dist         = float(p('carrot_dist_m'))
@@ -169,6 +174,7 @@ class LaneBevCarrotNode(Node):
         self._img_h               = int(p('image_height'))
         self._min_proj            = float(p('min_proj_m'))
         self._max_proj            = float(p('max_proj_m'))
+        self._min_carrot_dist     = float(p('min_carrot_dist_m'))
         self._max_carrot_dist     = float(p('max_carrot_dist_m'))
         self._roi_top             = float(p('roi_top_frac'))
         self._white_v_min         = int(p('white_v_min'))
@@ -186,6 +192,8 @@ class LaneBevCarrotNode(Node):
         self._fallback_dists      = list(p('fallback_dists_m'))
         self._fallback_laterals   = list(p('fallback_laterals_m'))
         self._straight_dist       = float(p('straight_ahead_dist_m'))
+        self._avoid_exit_clear_sec = float(p('avoid_exit_clear_sec'))
+        self._avoid_exit_half_w   = float(p('avoid_exit_half_w'))
 
         # Optics
         self._hfov = hfov
@@ -227,6 +235,8 @@ class LaneBevCarrotNode(Node):
         self._avoid_target        = None
         self._avoid_lock_until    = 0.0
         self._clear_lane_streak   = 0
+        self._avoid_ref_yaw       = 0.0
+        self._last_obs_seen       = -1e9
         self._smooth_carrot_xy    = None
         self._paused              = False
 
@@ -502,7 +512,7 @@ class LaneBevCarrotNode(Node):
         return best
 
     def _obstacle_ahead(self, rx_map: float, ry_map: float, yaw: float,
-                        max_fwd: float = 2.1, half_w: float = 0.68) -> bool:
+                        max_fwd: float = 3.5, half_w: float = 0.68) -> bool:
         """Return True when LiDAR sees an obstacle inside the forward bumper corridor."""
         if self._scan_pts_map is None or len(self._scan_pts_map) == 0:
             return False
@@ -512,6 +522,28 @@ class LaneBevCarrotNode(Node):
         fwd = dx * c + dy * s
         lat = -dx * s + dy * c
         return bool(np.any((fwd > 0.50) & (fwd < max_fwd) & (np.abs(lat) < half_w)))
+
+    def _enter_avoid(self, side_sign: int, ref_yaw: float, target: tuple, now_sec: float):
+        """Start (or continue) an avoidance manoeuvre. Side and reference heading are
+        locked on entry so the carrot cannot flip sides or snap back to center mid-manoeuvre."""
+        if not self._avoid_mode:
+            self._avoid_ref_yaw = ref_yaw
+            self._last_obs_seen = now_sec
+            self._avoid_side_sign = 0   # fresh manoeuvre: choose side anew
+            self.get_logger().info(
+                f'Avoid: enter (side={"left" if side_sign > 0 else "right" if side_sign < 0 else "n/a"})')
+        self._avoid_mode = True
+        if side_sign != 0 and self._avoid_side_sign == 0:
+            self._avoid_side_sign = side_sign
+        self._avoid_target = target
+
+    def _exit_avoid(self, reason: str):
+        if self._avoid_mode:
+            self.get_logger().info(f'Avoid: exit ({reason})')
+        self._avoid_mode = False
+        self._avoid_target = None
+        self._avoid_side_sign = 0
+        self._smooth_carrot_xy = None
 
     def _stabilize_carrot(self, carrot: tuple, max_step_m: float = 0.45, alpha: float = 0.40) -> tuple:
         """Clamp single-frame projection spikes and smooth lane-following carrot in map frame."""
@@ -956,7 +988,8 @@ class LaneBevCarrotNode(Node):
 
         return False
 
-    def _publish_carrot(self, carrot: tuple, rx_map: float, ry_map: float, is_final: bool = False):
+    def _publish_carrot(self, carrot: tuple, rx_map: float, ry_map: float, is_final: bool = False,
+                        yaw_override: float | None = None):
         msg = PoseStamped()
         msg.header.stamp    = self.get_clock().now().to_msg()
         msg.header.frame_id = 'map'
@@ -966,9 +999,12 @@ class LaneBevCarrotNode(Node):
         if is_final and self._final_goal is not None:
             msg.pose.orientation = self._final_goal.pose.orientation
         else:
-            dx  = carrot[0] - rx_map
-            dy  = carrot[1] - ry_map
-            yaw = math.atan2(dy, dx)
+            if yaw_override is not None:
+                yaw = yaw_override
+            else:
+                dx  = carrot[0] - rx_map
+                dy  = carrot[1] - ry_map
+                yaw = math.atan2(dy, dx)
             msg.pose.orientation.z = math.sin(yaw / 2.0)
             msg.pose.orientation.w = math.cos(yaw / 2.0)
 
@@ -1058,7 +1094,7 @@ class LaneBevCarrotNode(Node):
                     row_idx = max(0, min(roi_h - 1, v_i - roi_y))
                     half_w_px = 0.5 * max(0.0, float(right_profile[row_idx] - left_profile[row_idx]))
                     if half_w_px >= 25.0:
-                        for frac in (-0.35, 0.35, -0.58, 0.58):
+                        for frac in (-0.35, 0.35, -0.58, 0.58, -0.80, 0.80):
                             u_lat = float(np.clip(u_mid + frac * half_w_px, 0, fw - 1))
                             u_lat_i = int(round(u_lat))
                             if not self._px_in_drive_zone((u_lat_i, v_i), drivable_corridor):
@@ -1120,35 +1156,42 @@ class LaneBevCarrotNode(Node):
 
             # Pull lookahead slightly closer on sharp curves to avoid cutting corners
             eff_carrot_dist = self._carrot_dist * (1.0 - 0.30 * min(1.0, self._last_curvature))
-            avoid_carrot_dist = max(eff_carrot_dist, min(2.1, self._max_carrot_dist))
+            avoid_carrot_dist = max(eff_carrot_dist, self._min_carrot_dist, min(2.1, self._max_carrot_dist))
             now_sec = self.get_clock().now().nanoseconds * 1e-9
+            # Obstacle presence with hysteresis. While avoiding, also test along the heading
+            # frozen at avoid entry with a wider corridor: turning away from the obstacle must
+            # not make it "disappear" and snap the carrot back to the lane center.
             obs_ahead = self._obstacle_ahead(rx_map, ry_map, map_yaw)
+            if self._avoid_mode:
+                obs_ahead = obs_ahead or self._obstacle_ahead(
+                    rx_map, ry_map, self._avoid_ref_yaw, half_w=self._avoid_exit_half_w)
+            if obs_ahead:
+                self._last_obs_seen = now_sec
+            if self._avoid_mode and (now_sec - self._last_obs_seen) >= self._avoid_exit_clear_sec:
+                self._exit_avoid('obstacle cleared')
 
-            # Hold active Nav2 avoidance plan only until lock expires so side carrots can be re-evaluated
+            # Hold the side carrot for the whole manoeuvre, until reached or no longer hazard-free
+            # (no camera drive-zone requirement: the target leaves the view as the robot turns).
             if self._avoid_mode and self._avoid_target is not None:
-                is_avoid_final = (self._avoid_target[0] == gx and self._avoid_target[1] == gy)
-                if now_sec < self._avoid_lock_until:
-                    avoid_px = self._pt_in_drive_zone(
-                        self._avoid_target[0], self._avoid_target[1], cam_pos, R_cam, drivable_corridor
-                    )
-                    if is_avoid_final or avoid_px is not None:
-                        dist_avoid = math.hypot(self._avoid_target[0] - rx_map, self._avoid_target[1] - ry_map)
-                        if dist_avoid > 0.65:
-                            carrot = self._avoid_target
-                            target_cam_px = self._map_to_cam_px(carrot[0], carrot[1], cam_pos, R_cam) if is_avoid_final else avoid_px
-                            mode = "NAV2_AVOID_LOCK"
-                            self._render_and_show_debug(frame, drivable_corridor, left_profile, right_profile,
-                                                        mid_profile, centerline_pts, carrot, target_cam_px,
-                                                        mode, rx_map, ry_map, dist_to_goal, cam_pos, R_cam, roi_y, roi_h)
-                            return
-                    else:
-                        self._avoid_mode = False
-                        self._avoid_target = None
+                tx, ty = self._avoid_target
+                is_avoid_final = (tx == gx and ty == gy)
+                dist_avoid = math.hypot(tx - rx_map, ty - ry_map)
+                if dist_avoid > 0.65 and (is_avoid_final or self._is_hazard_free(tx, ty)):
+                    carrot = self._avoid_target
+                    target_cam_px = self._map_to_cam_px(tx, ty, cam_pos, R_cam)
+                    mode = "NAV2_AVOID_LOCK"
+                    self._render_and_show_debug(frame, drivable_corridor, left_profile, right_profile,
+                                                mid_profile, centerline_pts, carrot, target_cam_px,
+                                                mode, rx_map, ry_map, dist_to_goal, cam_pos, R_cam, roi_y, roi_h)
+                    return
+                # Reached or became unsafe: choose the next side carrot (same side) below.
+                self._avoid_target = None
 
             best_score = float('inf')
-            center_blocked_by_hazard = False
-            min_mid_dist = max(self._min_proj, min(0.8, eff_carrot_dist * 0.5))
-            for cand in projected_midpoints:
+            # While avoiding, the lane center is off-limits until the obstacle has cleared.
+            center_blocked_by_hazard = self._avoid_mode
+            min_mid_dist = max(self._min_proj, min(self._min_carrot_dist, self._max_carrot_dist))
+            for cand in ([] if self._avoid_mode else projected_midpoints):
                 pt = cand['ground']
                 d = cand['dist']
                 if d < min_mid_dist or d > self._max_carrot_dist or d > dist_to_goal:
@@ -1183,18 +1226,6 @@ class LaneBevCarrotNode(Node):
                     carrot, target_cam_px, cam_pos, R_cam, drivable_corridor
                 )
 
-            if carrot is not None:
-                if not obs_ahead:
-                    self._clear_lane_streak += 1
-                    if self._clear_lane_streak >= 2:
-                        self._avoid_mode = False
-                        self._avoid_target = None
-                        self._avoid_side_sign = 0
-                else:
-                    self._clear_lane_streak = 0
-            else:
-                self._clear_lane_streak = 0
-
             # In-lane lateral avoidance: ONLY when a physical hazard (LiDAR obstacle or pothole) blocks centerline
             if carrot is None and (obs_ahead or center_blocked_by_hazard) and projected_laterals:
                 best_lat_score = float('inf')
@@ -1202,12 +1233,12 @@ class LaneBevCarrotNode(Node):
                 for cand in projected_laterals:
                     pt = cand['ground']
                     d = cand['dist']
-                    if d > self._max_carrot_dist or d > dist_to_goal:
+                    if d < min_mid_dist or d > self._max_carrot_dist or d > dist_to_goal:
                         continue
                     if not self._is_safe(pt[0], pt[1]):
                         continue
-                    if not self._is_path_hazard_free(rx_map, ry_map, pt[0], pt[1]):
-                        continue
+                    # Do NOT reject a side carrot just because the straight chord clips the obstacle:
+                    # the carrot is only a safe subgoal ahead; Nav2 curves around obstacles to reach it.
                     c_vec = np.array([pt[0] - rx_map, pt[1] - ry_map])
                     proj = float(np.dot(c_vec, goal_dir))
                     if proj <= -0.25 * max(d, 0.1):
@@ -1215,15 +1246,14 @@ class LaneBevCarrotNode(Node):
                     clearance = self._lateral_clearance(pt[0], pt[1])
                     progress_norm = proj / max(d, 0.1)
                     side_sign = -1 if cand['lat_frac'] < 0.0 else 1
-                    side_flip_penalty = 0.0
-                    if self._avoid_side_sign != 0 and now_sec < self._avoid_side_until and side_sign != self._avoid_side_sign:
-                        side_flip_penalty = 0.85
+                    # Side is locked for the whole manoeuvre: never flip left<->right mid-avoid.
+                    if self._avoid_mode and self._avoid_side_sign != 0 and side_sign != self._avoid_side_sign:
+                        continue
                     score = (
                         abs(d - avoid_carrot_dist)
                         - 0.65 * clearance
                         - 0.30 * progress_norm
                         + 0.30 * abs(cand['lat_frac'])
-                        + side_flip_penalty
                     )
                     if score < best_lat_score:
                         best_lat_score = score
@@ -1232,11 +1262,7 @@ class LaneBevCarrotNode(Node):
                         chosen_side = side_sign
                         mode = "LANE_AVOID_OBSTACLE"
                 if carrot is not None and chosen_side != 0:
-                    self._avoid_side_sign = chosen_side
-                    self._avoid_side_until = now_sec + 4.0
-                    self._avoid_mode = True
-                    self._avoid_target = carrot
-                    self._avoid_lock_until = now_sec + 3.5
+                    self._enter_avoid(chosen_side, map_yaw, carrot, now_sec)
 
             # Verified bypass / global Nav2 route fallback (NEVER publish unverified DIRECT_NAV_GOAL)
             if carrot is None:
@@ -1275,9 +1301,7 @@ class LaneBevCarrotNode(Node):
                         target_cam_px = self._map_to_cam_px(carrot[0], carrot[1], cam_pos, R_cam)
                         mode = "NAV2_GLOBAL_BYPASS"
                     if obs_ahead or center_blocked_by_hazard:
-                        self._avoid_mode = True
-                        self._avoid_target = carrot
-                        self._avoid_lock_until = now_sec + 4.5
+                        self._enter_avoid(0, map_yaw, carrot, now_sec)
             else:
                 self._streak = 0
 
@@ -1294,6 +1318,13 @@ class LaneBevCarrotNode(Node):
                 ):
                     self._last_pub_time = now_sec
                     self._publish_carrot(carrot, rx_map, ry_map, is_final=True)
+            elif mode == "LANE_AVOID_OBSTACLE":
+                if (self._last_pub_carrot is None
+                        or math.hypot(carrot[0] - self._last_pub_carrot[0],
+                                      carrot[1] - self._last_pub_carrot[1]) > 0.05):
+                    self._last_pub_time = now_sec
+                    self._publish_carrot(carrot, rx_map, ry_map, is_final=False,
+                                         yaw_override=self._avoid_ref_yaw)
             elif self._should_publish(carrot, rx_map, ry_map, is_final=is_final):
                 self._publish_carrot(carrot, rx_map, ry_map, is_final=is_final)
 
@@ -1314,7 +1345,7 @@ class LaneBevCarrotNode(Node):
                 mode = "ROAD CENTERING (UNMARKED ROAD)"
             eff_carrot_dist = self._carrot_dist * (1.0 - 0.30 * min(1.0, self._last_curvature))
             obs_ahead = self._obstacle_ahead(rx_map, ry_map, map_yaw)
-            min_mid_dist = max(self._min_proj, min(0.8, eff_carrot_dist * 0.5))
+            min_mid_dist = max(self._min_proj, min(self._min_carrot_dist, self._max_carrot_dist))
             best_score = float('inf')
             center_blocked_by_hazard = False
             for cand in projected_midpoints:
