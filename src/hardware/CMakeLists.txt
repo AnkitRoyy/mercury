@@ -25,6 +25,7 @@ install(PROGRAMS
   hardware/wheel_odom_node.py
   hardware/fake_encoders.py
   hardware/video_cam_node.py
+  hardware/imu_bias_filter_node.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

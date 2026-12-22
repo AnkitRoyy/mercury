@@ -28,6 +28,7 @@ from sensor_msgs.msg import Image, Imu, LaserScan, NavSatFix
 from std_msgs.msg import Float32MultiArray, String
 
 
+_ANSI_RE = re.compile(r'\x1b\[[0-9;]*m')
 _STATUS_RE = re.compile(r'L=([-+]?\d+(?:\.\d+)?)\s+R=([-+]?\d+(?:\.\d+)?)')
 _RECOVERY_KEYWORDS = (
     'clear', 'spin', 'backup', 'wait', 'recovery', 'costmap',
@@ -38,6 +39,11 @@ _NOISE_PATTERNS = (
     '[ESP32] [STATUS]',
     '[STATUS]',
     'Timed out waiting for transform',
+    'Reached the goal!',          # controller_server says this for every carrot too
+    'FINAL GOAL REACHED',         # shown via /perception/goal_event instead
+    'carrot goal succeeded',      # shown via /perception/goal_event instead
+    'FINAL GOAL FAILED',          # shown via /perception/goal_event instead
+    'carrot goal failed',         # shown via /perception/goal_event instead
 )
 _WATCHED_NODES = (
     'planner_server',
@@ -96,6 +102,11 @@ class TelemetryState:
 
         self.carrot_xy = None
         self.final_goal_xy = None
+        self.final_reached = False
+        self.final_failed = False
+        self.carrot_success_count = 0
+        self.carrot_fail_count = 0
+        self.last_carrot_success_xy = None
 
         self.min_obs_dist = None
         self.min_obs_sector = '—'
@@ -140,6 +151,7 @@ class TelemetryNode(Node):
         self.create_subscription(Odometry, '/odometry/filtered', self._odom_cb, 10)
         self.create_subscription(PoseStamped, '/goal_pose', self._carrot_cb, 10)
         self.create_subscription(PoseStamped, '/final_goal', self._final_goal_cb, 10)
+        self.create_subscription(String, '/perception/goal_event', self._goal_event_cb, 10)
         self.create_subscription(BehaviorTreeLog, '/behavior_tree_log', self._bt_log_cb, 10)
         self.create_subscription(Log, '/rosout', self._rosout_cb, 50)
 
@@ -200,12 +212,58 @@ class TelemetryNode(Node):
     def _final_goal_cb(self, msg: PoseStamped):
         with self._s.lock:
             self._s.final_goal_xy = (float(msg.pose.position.x), float(msg.pose.position.y))
+            self._s.final_reached = False
+            self._s.final_failed = False
+            self._s.carrot_success_count = 0
+            self._s.carrot_fail_count = 0
+            self._s.last_carrot_success_xy = None
             self._s.nav_state = 'NAVIGATING'
             self._s.last_reason = (
                 f'New final goal ({msg.pose.position.x:.2f}, {msg.pose.position.y:.2f})'
             )
             self._s.last_reason_level = 'INFO'
             self._s.add_event('INFO', 'goal', self._s.last_reason)
+
+    def _goal_event_cb(self, msg: String):
+        parts = msg.data.split('|')
+        with self._s.lock:
+            if parts[0] == 'FINAL_REACHED' and len(parts) >= 5:
+                x, y, d, src = float(parts[1]), float(parts[2]), float(parts[3]), parts[4]
+                self._s.final_reached = True
+                self._s.final_failed = False
+                self._s.nav_state = 'FINAL GOAL REACHED'
+                self._s.last_reason = (
+                    f'*** FINAL GOAL REACHED *** ({x:.2f}, {y:.2f})  dist={d:.2f} m  '
+                    f'via {src}  after {self._s.carrot_success_count} carrot(s)')
+                self._s.last_reason_level = 'FINAL'
+                self._s.add_event('FINAL', 'goal', self._s.last_reason)
+            elif parts[0] == 'CARROT_SUCCEEDED' and len(parts) >= 4:
+                n, x, y = int(parts[1]), float(parts[2]), float(parts[3])
+                self._s.carrot_success_count = n
+                self._s.last_carrot_success_xy = (x, y)
+                if not self._s.final_reached:
+                    self._s.nav_state = 'NAVIGATING'
+                self._s.last_reason = (
+                    f'Carrot #{n} succeeded at ({x:.2f}, {y:.2f}) - continuing to final goal')
+                self._s.last_reason_level = 'CARROT'
+                self._s.add_event('CARROT', 'carrot', self._s.last_reason)
+            elif parts[0] == 'FINAL_FAILED' and len(parts) >= 3:
+                x, y = float(parts[1]), float(parts[2])
+                self._s.final_failed = True
+                self._s.nav_state = 'FINAL GOAL FAILED'
+                self._s.last_reason = (
+                    f'*** FINAL GOAL FAILED *** ({x:.2f}, {y:.2f})  Nav2 aborted the final goal')
+                self._s.last_reason_level = 'FINAL_FAIL'
+                self._s.add_event('FINAL_FAIL', 'goal', self._s.last_reason)
+            elif parts[0] == 'CARROT_FAILED' and len(parts) >= 4:
+                n, x, y = int(parts[1]), float(parts[2]), float(parts[3])
+                self._s.carrot_fail_count = n
+                if not self._s.final_reached:
+                    self._s.nav_state = 'CARROT GOAL FAILED'
+                self._s.last_reason = (
+                    f'Carrot fail #{n} at ({x:.2f}, {y:.2f}) - Nav2 aborted it, waiting for next carrot')
+                self._s.last_reason_level = 'CARROT_FAIL'
+                self._s.add_event('CARROT_FAIL', 'carrot', self._s.last_reason)
 
     def _bt_log_cb(self, msg: BehaviorTreeLog):
         now = time.time()
@@ -227,9 +285,13 @@ class TelemetryNode(Node):
                 elif ev.node_name == 'NavigateWithReplanning':
                     if ev.current_status == 'RUNNING':
                         self._s.nav_state = 'NAVIGATING'
-                    elif ev.current_status == 'SUCCESS':
+                    elif ev.current_status == 'SUCCESS' and self._s.final_goal_xy is None:
+                        # No /final_goal in play (goal sent straight to Nav2). With a final goal,
+                        # Nav2 SUCCESS may just be a carrot -> /perception/goal_event decides.
                         self._s.nav_state = 'GOAL REACHED'
-                    elif ev.current_status == 'FAILURE':
+                    elif ev.current_status == 'FAILURE' and self._s.final_goal_xy is None:
+                        # With a final goal, /perception/goal_event says whether it was the
+                        # final goal or a carrot that failed.
                         self._s.nav_state = 'GOAL FAILED'
 
     def _scan_cb(self, msg: LaserScan):
@@ -266,7 +328,7 @@ class TelemetryNode(Node):
         if not any(node_name.startswith(w) for w in _WATCHED_NODES):
             return
 
-        text = msg.msg.strip()
+        text = _ANSI_RE.sub('', msg.msg).strip()
         if not text or any(p in text for p in _NOISE_PATTERNS):
             return
 
@@ -295,7 +357,8 @@ class TelemetryNode(Node):
                 self._s.last_reason = 'Planner failed: Robot footprint is inside lethal costmap space'
                 self._s.last_reason_level = 'ERROR'
             elif 'failed to generate a valid path' in low or 'goal failed' in low:
-                self._s.nav_state = 'GOAL FAILED'
+                if self._s.final_goal_xy is None:
+                    self._s.nav_state = 'GOAL FAILED'
                 self._s.last_reason = f'{node_name}: {text}'
                 self._s.last_reason_level = 'ERROR'
             elif 'clear entirely the global_costmap' in low or 'clear entirely the local_costmap' in low:
@@ -308,10 +371,6 @@ class TelemetryNode(Node):
             elif 'goal was canceled' in low or 'stopping the robot' in low:
                 self._s.last_reason = 'Controller stopped robot: goal canceled/aborted'
                 self._s.last_reason_level = 'WARN'
-            elif 'goal reached' in low:
-                self._s.nav_state = 'GOAL REACHED'
-                self._s.last_reason = text
-                self._s.last_reason_level = 'INFO'
             elif lvl in ('WARN', 'ERROR'):
                 self._s.last_reason = f'{node_name}: {text}'
                 self._s.last_reason_level = lvl
@@ -345,6 +404,7 @@ class TelemetryApp:
             'pose': tk.StringVar(value='x=0.00 m   y=0.00 m   yaw=0.0 deg'),
             'recovery': tk.StringVar(value='None'),
             'goal_info': tk.StringVar(value='Final: None  |  Carrot: None'),
+            'goal_progress': tk.StringVar(value='Carrots succeeded: 0  |  Final: --'),
             'obstacle': tk.StringVar(value='No /scan data'),
             'sensors': tk.StringVar(value='SCAN: --  IMU: --  GPS: --  CAM: --  ESP32: --'),
         }
@@ -420,6 +480,7 @@ class TelemetryApp:
             ('Pose    : ', 'pose'),
             ('Recovery: ', 'recovery'),
             ('Targets : ', 'goal_info'),
+            ('Progress: ', 'goal_progress'),
             ('LiDAR   : ', 'obstacle'),
             ('Links   : ', 'sensors'),
         ):
@@ -438,6 +499,12 @@ class TelemetryApp:
         self._log_box.tag_config('ERROR', foreground='#ff6b6b')
         self._log_box.tag_config('WARN', foreground='#ffd166')
         self._log_box.tag_config('INFO', foreground='#7ee787')
+        self._log_box.tag_config('CARROT', foreground='#22d3ee')
+        self._log_box.tag_config('FINAL', foreground='#ffffff', background='#15803d',
+                                 font=('Monospace', 10, 'bold'))
+        self._log_box.tag_config('CARROT_FAIL', foreground='#fb923c')
+        self._log_box.tag_config('FINAL_FAIL', foreground='#ffffff', background='#b91c1c',
+                                 font=('Monospace', 10, 'bold'))
 
     def _refresh(self):
         now = time.time()
@@ -460,7 +527,9 @@ class TelemetryApp:
                 self._s.recovery_active = False
                 rec_str = 'Inactive'
                 badge = self._s.nav_state
-                if 'FAILED' in badge or 'BLOCKED' in badge:
+                if 'CARROT GOAL FAILED' in badge:
+                    badge_bg = '#c2410c'
+                elif 'FAILED' in badge or 'BLOCKED' in badge:
                     badge_bg = '#b91c1c'
                 elif 'REACHED' in badge:
                     badge_bg = '#15803d'
@@ -472,7 +541,7 @@ class TelemetryApp:
             if not cmd_fresh or (abs(v) < 0.005 and abs(w) < 0.01):
                 motion = 'STOPPED'
                 motion_fg = '#f87171'
-                why_motion = self._s.last_reason if self._s.last_reason_level in ('WARN', 'ERROR') or 'Goal' in self._s.last_reason else 'STOPPED (cmd_vel = 0 or idle)'
+                why_motion = self._s.last_reason if self._s.last_reason_level in ('WARN', 'ERROR', 'FINAL', 'CARROT', 'FINAL_FAIL', 'CARROT_FAIL') or 'Goal' in self._s.last_reason else 'STOPPED (cmd_vel = 0 or idle)'
             elif abs(v) < 0.01 and abs(w) >= 0.01:
                 direction = 'LEFT' if w > 0 else 'RIGHT'
                 motion = f'SPINNING {direction}'
@@ -488,7 +557,15 @@ class TelemetryApp:
                 motion_fg = '#4ee48e'
                 why_motion = f'Tracking forward path (v={v:.2f} m/s, w={w:+.2f} rad/s)'
 
-            if self._s.last_reason_level == 'ERROR':
+            if self._s.last_reason_level == 'FINAL':
+                reason_fg = '#4ade80'
+            elif self._s.last_reason_level == 'CARROT':
+                reason_fg = '#22d3ee'
+            elif self._s.last_reason_level == 'FINAL_FAIL':
+                reason_fg = '#f87171'
+            elif self._s.last_reason_level == 'CARROT_FAIL':
+                reason_fg = '#fb923c'
+            elif self._s.last_reason_level == 'ERROR':
                 reason_fg = '#ff6b6b'
             elif self._s.last_reason_level == 'WARN':
                 reason_fg = '#ffd166'
@@ -497,6 +574,20 @@ class TelemetryApp:
 
             fg_txt = f'({self._s.final_goal_xy[0]:.2f}, {self._s.final_goal_xy[1]:.2f})' if self._s.final_goal_xy else 'None'
             cg_txt = f'({self._s.carrot_xy[0]:.2f}, {self._s.carrot_xy[1]:.2f})' if self._s.carrot_xy else 'None'
+            if self._s.final_reached:
+                fg_txt += ' REACHED'
+            elif self._s.final_failed:
+                fg_txt += ' FAILED'
+            lcs = self._s.last_carrot_success_xy
+            progress_txt = (
+                f'Carrots succeeded: {self._s.carrot_success_count}'
+                + (f' (last {lcs[0]:.2f}, {lcs[1]:.2f})' if lcs else '')
+                + f', failed: {self._s.carrot_fail_count}'
+                + '  |  Final: '
+                + ('REACHED' if self._s.final_reached
+                   else 'FAILED' if self._s.final_failed
+                   else ('pending' if self._s.final_goal_xy else '--'))
+            )
 
             if self._s.min_obs_dist is not None and (now - self._s.scan_time) < 2.0:
                 obs_txt = f'Closest {self._s.min_obs_dist:.2f} m ({self._s.min_obs_sector})'
@@ -530,6 +621,7 @@ class TelemetryApp:
             )
             self._vars['recovery'].set(rec_str)
             self._vars['goal_info'].set(f'Final: {fg_txt}  |  Carrot: {cg_txt}')
+            self._vars['goal_progress'].set(progress_txt)
             self._vars['obstacle'].set(obs_txt)
             self._vars['sensors'].set(sensors_txt)
 

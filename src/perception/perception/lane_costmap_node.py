@@ -259,7 +259,7 @@ class LaneCostmapNode(Node):
                 dx = wx - float(robot_pos[0])
                 if dx * dx + dy * dy <= r_sq:
                     idx = row * self._grid_w + col
-                    if self._grid[idx] >= 90:
+                    if self._grid[idx] == 100:
                         self._grid[idx] = np.int8(-1)
                         self._lethal_stamp[idx] = 0.0
 
@@ -288,13 +288,13 @@ class LaneCostmapNode(Node):
                 lat_val = best + side_sign * lat_off
                 wx = robot_pos[0] + fwd_d * robot_fwd[0] + lat_val * robot_left[0]
                 wy = robot_pos[1] + fwd_d * robot_fwd[1] + lat_val * robot_left[1]
-                self._mark_world(wx, wy, 95)
+                self._mark_world(wx, wy, 100)
             fwd_d += self._res
 
     def _mark(self, col, row, value):
         idx = row * self._grid_w + col
-        if value >= 30:
-            self._grid[idx] = np.int8(value)
+        if value == 100:
+            self._grid[idx] = np.int8(100)
             self._lethal_stamp[idx] = self.get_clock().now().nanoseconds / 1e9
         else:
             self._grid[idx] = np.int8(0)
@@ -372,7 +372,7 @@ class LaneCostmapNode(Node):
                     for du in range(0, max(4, self._lethal_px // 2), 4):
                         pt = self._project_ground(lx - du, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
                         if pt:
-                            self._mark_world(pt[0], pt[1], 95)
+                            self._mark_world(pt[0], pt[1], 100)
                             if du == 0:
                                 left_pts.append(pt)
 
@@ -380,21 +380,9 @@ class LaneCostmapNode(Node):
                     for du in range(0, max(4, self._lethal_px // 2), 4):
                         pt = self._project_ground(rx + du, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
                         if pt:
-                            self._mark_world(pt[0], pt[1], 95)
+                            self._mark_world(pt[0], pt[1], 100)
                             if du == 0:
                                 right_pts.append(pt)
-
-                # Soft U-shaped interior gradient (0 centerline, 30 mid-shoulder, 65 outer shoulder)
-                if lx > 2.0 and rx < float(fw - 3) and (rx - lx) >= 40.0:
-                    mid_u = 0.5 * (lx + rx)
-                    half_u = 0.5 * (rx - lx)
-                    for frac in (-0.88, -0.62, -0.25, 0.0, 0.25, 0.62, 0.88):
-                        a_f = abs(frac)
-                        cost_v = 0 if a_f <= 0.35 else (30 if a_f <= 0.70 else 65)
-                        u_s = mid_u + frac * half_u
-                        pt = self._project_ground(u_s, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
-                        if pt:
-                            self._mark_world(pt[0], pt[1], cost_v)
 
             self._extend_wall_to_robot(left_pts, robot_pos, robot_fwd, robot_left, side_sign=1.0)
             self._extend_wall_to_robot(right_pts, robot_pos, robot_fwd, robot_left, side_sign=-1.0)
@@ -446,7 +434,7 @@ class LaneCostmapNode(Node):
                             for du in range(0, max(4, self._lethal_px // 2), 4):
                                 pt = self._project_ground(x_edge - du, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
                                 if pt:
-                                    self._mark_world(pt[0], pt[1], 95)
+                                    self._mark_world(pt[0], pt[1], 100)
                                     if du == 0:
                                         left_pts.append(pt)
                         else:
@@ -456,7 +444,7 @@ class LaneCostmapNode(Node):
                             for du in range(0, max(4, self._lethal_px // 2), 4):
                                 pt = self._project_ground(x_edge + du, y_full, cam_pos, R_cam, robot_pos, robot_fwd)
                                 if pt:
-                                    self._mark_world(pt[0], pt[1], 95)
+                                    self._mark_world(pt[0], pt[1], 100)
                                     if du == 0:
                                         right_pts.append(pt)
 
@@ -510,7 +498,7 @@ class LaneCostmapNode(Node):
 
         now = self.get_clock().now().nanoseconds / 1e9
         expired = (
-            (self._grid >= 30) &
+            (self._grid == 100) &
             (self._lethal_stamp > 0) &
             ((now - self._lethal_stamp) > self._decay_sec)
         )

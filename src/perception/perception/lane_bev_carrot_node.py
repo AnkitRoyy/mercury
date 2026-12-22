@@ -31,6 +31,9 @@ import tf2_ros
 from cv_bridge import CvBridge
 from sensor_msgs.msg import Image, LaserScan
 from geometry_msgs.msg import PoseStamped
+from std_msgs.msg import String
+from action_msgs.msg import GoalStatus, GoalStatusArray
+from action_msgs.srv import CancelGoal
 from nav_msgs.msg import Odometry, OccupancyGrid
 import tf_transformations
 
@@ -41,6 +44,13 @@ from perception.lane_tracker_core import (
     load_segmentation_engine,
     resolve_model_path,
 )
+
+# ANSI colours so the two goal events stand out differently in the launch terminal
+_ANSI_FINAL  = '\033[1;97;42m'   # bold white on green
+_ANSI_CARROT = '\033[1;96m'      # bold cyan
+_ANSI_FINAL_FAIL  = '\033[1;97;41m'   # bold white on red
+_ANSI_CARROT_FAIL = '\033[1;93m'      # bold yellow
+_ANSI_RESET  = '\033[0m'
 
 # Transformation matrix from camera optical frame (X right, Y down, Z forward)
 # to camera link / body frame (X forward, Y left, Z up)
@@ -132,7 +142,10 @@ class LaneBevCarrotNode(Node):
         # ── Parameters ────────────────────────────────────────────────────────
         self.declare_parameter('use_carrot',             True)
         self.declare_parameter('carrot_dist_m',          2.5)
-        self.declare_parameter('goal_tolerance',         0.35)
+        self.declare_parameter('goal_tolerance',         1.0)
+        self.declare_parameter('goal_pass_radius',       1.0)   # goal behind robot & within this -> reached
+        self.declare_parameter('final_snap_dist',        4.5)   # within this of final goal -> lock onto it
+        self.declare_parameter('final_abeam_max_dist',   7.0)   # goal level/behind & within this -> lock onto it
         self.declare_parameter('publish_rate',           8.0)
         self.declare_parameter('allow_standalone_nn',    True)
         self.declare_parameter('mask_stale_sec',         1.5)
@@ -164,6 +177,9 @@ class LaneBevCarrotNode(Node):
         self._use_carrot          = bool(p('use_carrot'))
         self._carrot_dist         = float(p('carrot_dist_m'))
         self._goal_tol            = float(p('goal_tolerance'))
+        self._goal_pass_r         = float(p('goal_pass_radius'))
+        self._final_snap_dist     = float(p('final_snap_dist'))
+        self._final_abeam_max     = float(p('final_abeam_max_dist'))
         rate                      = float(p('publish_rate'))
         self._allow_standalone_nn = bool(p('allow_standalone_nn'))
         self._mask_stale_sec      = float(p('mask_stale_sec'))
@@ -222,6 +238,14 @@ class LaneBevCarrotNode(Node):
         self._streak              = 0
         self._goal_reached        = False
         self._final_published     = False
+        self._final_announced     = False   # FINAL GOAL REACHED printed once per /final_goal
+        self._final_locked        = False   # once within proximity zone, never fall back to lane carrots
+        self._carrot_fail_count   = 0
+        self._seen_nav_aborted    = set()   # Nav2 goal ids already classified as aborted
+        self._pub_history         = deque(maxlen=64)  # (t_sec, is_final, x, y) of goals sent to Nav2
+        self._min_goal_dist       = float('inf')  # closest approach to the final goal so far
+        self._carrot_success_count = 0      # Nav2 successes on intermediate carrots
+        self._seen_nav_succeeded  = set()   # Nav2 goal ids already reported
         self._last_pub_carrot     = None
         self._last_pub_time       = 0.0
         self._avoid_side_sign     = 0
@@ -268,10 +292,21 @@ class LaneBevCarrotNode(Node):
         self.create_subscription(OccupancyGrid, '/perception/pothole_costmap',  self._pothole_cb,   lq)
         self.create_subscription(Bool,          '/start',                       self._start_cb,     10)
         self.create_subscription(Bool,          '/done',                        self._done_cb,      10)
+        # Nav2 result per goal: tells us whether Nav2 succeeded on a carrot or on the final goal
+        status_qos = rclpy.qos.QoSProfile(
+            reliability=rclpy.qos.ReliabilityPolicy.RELIABLE,
+            durability=rclpy.qos.DurabilityPolicy.TRANSIENT_LOCAL,
+            history=rclpy.qos.HistoryPolicy.KEEP_LAST, depth=1)
+        self.create_subscription(GoalStatusArray, '/navigate_to_pose/_action/status',
+                                 self._nav_status_cb, status_qos)
 
         # Publishers
         self._pub = self.create_publisher(PoseStamped, '/goal_pose', 10)
         self._carrot_debug_pub = self.create_publisher(Image, '/perception/carrot_debug/image', sq)
+        # Goal events for telemetry: "FINAL_REACHED|x|y|dist|source" / "CARROT_SUCCEEDED|n|x|y"
+        self._goal_event_pub = self.create_publisher(String, '/perception/goal_event', 10)
+        # Used to stop Nav2 once the final goal is reached (zero goal id + zero stamp = cancel all)
+        self._nav_cancel_cli = self.create_client(CancelGoal, '/navigate_to_pose/_action/cancel_goal')
 
         # Timer & live parameter callback
         self.add_on_set_parameters_callback(self._on_param_change)
@@ -323,6 +358,11 @@ class LaneBevCarrotNode(Node):
         self._streak       = 0
         self._goal_reached = False
         self._final_published = False
+        self._final_announced = False
+        self._final_locked    = False
+        self._min_goal_dist   = float('inf')
+        self._carrot_fail_count = 0
+        self._carrot_success_count = 0
         self._last_pub_carrot = None
         self._last_pub_time   = 0.0
         self._avoid_mode      = False
@@ -333,6 +373,118 @@ class LaneBevCarrotNode(Node):
         self._smooth_carrot_xy  = None
         self.get_logger().info(
             f'Received /final_goal at ({msg.pose.position.x:.2f}, {msg.pose.position.y:.2f})')
+
+    # ── Goal events (final goal reached vs. intermediate carrot succeeded) ──────
+    def _announce_final(self, gx: float, gy: float, dist: float, source: str):
+        if self._final_announced:
+            return
+        self._final_announced = True
+        self.get_logger().info(
+            f'{_ANSI_FINAL} *** FINAL GOAL REACHED *** ({gx:.2f}, {gy:.2f}) '
+            f'dist={dist:.2f}m via {source} after {self._carrot_success_count} carrot(s) {_ANSI_RESET}')
+        self._goal_event_pub.publish(
+            String(data=f'FINAL_REACHED|{gx:.2f}|{gy:.2f}|{dist:.2f}|{source}'))
+
+    def _finish_final_goal(self, gx: float, gy: float, dist: float, source: str, cancel_nav2: bool):
+        """Final goal is done: announce once, stop producing carrots, optionally stop Nav2."""
+        self._announce_final(gx, gy, dist, source)
+        self._final_goal       = None
+        self._final_locked     = False
+        self._min_goal_dist    = float('inf')
+        self._streak           = 0
+        self._avoid_side_sign  = 0
+        self._avoid_mode       = False
+        self._avoid_target     = None
+        self._goal_reached     = True
+        self._last_pub_carrot  = None
+        if cancel_nav2:
+            if self._nav_cancel_cli.service_is_ready():
+                self._nav_cancel_cli.call_async(CancelGoal.Request())
+            else:
+                self.get_logger().warn('navigate_to_pose cancel service not ready; Nav2 may keep driving')
+
+    def _announce_carrot(self, cx: float, cy: float):
+        self._carrot_success_count += 1
+        self.get_logger().info(
+            f'{_ANSI_CARROT}[carrot #{self._carrot_success_count}] carrot goal succeeded '
+            f'at ({cx:.2f}, {cy:.2f}) -- continuing to final goal{_ANSI_RESET}')
+        self._goal_event_pub.publish(
+            String(data=f'CARROT_SUCCEEDED|{self._carrot_success_count}|{cx:.2f}|{cy:.2f}'))
+
+    def _announce_final_failed(self, gx: float, gy: float):
+        self.get_logger().error(
+            f'{_ANSI_FINAL_FAIL} *** FINAL GOAL FAILED *** ({gx:.2f}, {gy:.2f}) '
+            f'Nav2 aborted the final goal {_ANSI_RESET}')
+        self._goal_event_pub.publish(String(data=f'FINAL_FAILED|{gx:.2f}|{gy:.2f}'))
+
+    def _announce_carrot_failed(self, cx: float, cy: float):
+        self._carrot_fail_count += 1
+        self.get_logger().warn(
+            f'{_ANSI_CARROT_FAIL}[carrot fail #{self._carrot_fail_count}] carrot goal failed '
+            f'at ({cx:.2f}, {cy:.2f}) -- Nav2 aborted it{_ANSI_RESET}')
+        self._goal_event_pub.publish(
+            String(data=f'CARROT_FAILED|{self._carrot_fail_count}|{cx:.2f}|{cy:.2f}'))
+
+    def _classify_nav_goal(self, stamp_sec: float):
+        """Match a Nav2 goal (by its accept time) to the goal we published just before it."""
+        best = None
+        for t, is_final, x, y in self._pub_history:
+            if t <= stamp_sec + 0.5:
+                best = (is_final, x, y)
+        return best
+
+    def _handle_nav_aborted(self, st, status_list):
+        gid = bytes(st.goal_info.goal_id.uuid)
+        if gid in self._seen_nav_aborted:
+            return
+        self._seen_nav_aborted.add(gid)
+        if len(self._seen_nav_aborted) > 200:
+            self._seen_nav_aborted = {gid}
+        # Nav2 aborts the running goal when a newer goal preempts it (every new carrot does
+        # this). That is not a failure: skip if any newer goal exists in the status list.
+        t_abort = st.goal_info.stamp.sec + st.goal_info.stamp.nanosec * 1e-9
+        for other in status_list:
+            t_other = other.goal_info.stamp.sec + other.goal_info.stamp.nanosec * 1e-9
+            if t_other > t_abort and bytes(other.goal_info.goal_id.uuid) != gid:
+                return
+        match = self._classify_nav_goal(t_abort)
+        if match is None:
+            if self._last_pub_carrot is None:
+                return          # not a goal sent by this node
+            match = (self._final_published, *self._last_pub_carrot)
+        is_final, x, y = match
+        if is_final:
+            self._announce_final_failed(x, y)
+        else:
+            self._announce_carrot_failed(x, y)
+
+    def _nav_status_cb(self, msg: GoalStatusArray):
+        for st in msg.status_list:
+            if st.status == GoalStatus.STATUS_ABORTED:
+                self._handle_nav_aborted(st, msg.status_list)
+                continue
+            if st.status != GoalStatus.STATUS_SUCCEEDED:
+                continue
+            gid = bytes(st.goal_info.goal_id.uuid)
+            if gid in self._seen_nav_succeeded:
+                continue
+            self._seen_nav_succeeded.add(gid)
+            if len(self._seen_nav_succeeded) > 200:
+                self._seen_nav_succeeded = {gid}
+            if self._last_pub_carrot is None:
+                continue
+            lx, ly = self._last_pub_carrot
+            rx, ry = getattr(self, '_robot_map_xy', (self._robot_x, self._robot_y))
+            dist = math.hypot(lx - rx, ly - ry)
+            # Final only if the last thing sent to Nav2 was the final goal AND the robot is
+            # actually there (guards against a carrot success arriving just after the switch).
+            if self._final_published and dist < max(0.6, self._goal_tol * 2.0):
+                if self._final_goal is not None:
+                    self._finish_final_goal(lx, ly, dist, 'Nav2', cancel_nav2=False)
+                else:
+                    self._announce_final(lx, ly, dist, 'Nav2')
+            elif not self._final_published:
+                self._announce_carrot(lx, ly)
 
     def _odom_cb(self, msg: Odometry):
         self._robot_x = msg.pose.pose.position.x
@@ -992,6 +1144,8 @@ class LaneBevCarrotNode(Node):
             msg.pose.orientation.w = math.cos(yaw / 2.0)
 
         self._pub.publish(msg)
+        self._pub_history.append((self.get_clock().now().nanoseconds * 1e-9,
+                                  bool(is_final), float(carrot[0]), float(carrot[1])))
         self._last_pub_carrot = (carrot[0], carrot[1])
         self._final_published = bool(is_final)
 
@@ -1024,6 +1178,7 @@ class LaneBevCarrotNode(Node):
             _, _, map_yaw = tf_transformations.euler_from_quaternion([bq.x, bq.y, bq.z, bq.w])
         except tf2_ros.TransformException:
             pass
+        self._robot_map_xy = (rx_map, ry_map)   # used by _nav_status_cb (map frame, same as goals)
 
         cam_pos, R_cam = None, None
         try:
@@ -1098,18 +1253,18 @@ class LaneBevCarrotNode(Node):
             gy = self._final_goal.pose.position.y
             dist_to_goal = math.hypot(gx - rx_map, gy - ry_map)
 
-            # Check if Goal Reached (only clear after final goal has actually been sent to Nav2)
-            if dist_to_goal < self._goal_tol:
-                if not self._final_published:
-                    self._publish_carrot((gx, gy), rx_map, ry_map, is_final=True)
-                self.get_logger().info(f'Goal reached! (dist={dist_to_goal:.2f}m < {self._goal_tol:.2f}m)')
-                self._final_goal = None
-                self._streak = 0
-                self._avoid_side_sign = 0
-                self._avoid_mode = False
-                self._avoid_target = None
-                self._goal_reached = True
-                self._last_pub_carrot = None
+            # Passed-the-goal check: goal is behind the robot, close, and we are now moving away
+            # from it (closest approach already happened). MPPI cannot reverse, so treat as reached.
+            along = (gx - rx_map) * math.cos(map_yaw) + (gy - ry_map) * math.sin(map_yaw)
+            moving_away = dist_to_goal > self._min_goal_dist + 0.05
+            self._min_goal_dist = min(self._min_goal_dist, dist_to_goal)
+            passed_goal = (self._final_locked and along < 0.0 and moving_away
+                           and dist_to_goal < self._goal_pass_r)
+
+            # Check if Goal Reached (within tolerance, or just passed it)
+            if dist_to_goal < self._goal_tol or passed_goal:
+                source = 'carrot tolerance' if dist_to_goal < self._goal_tol else 'passed goal'
+                self._finish_final_goal(gx, gy, dist_to_goal, source, cancel_nav2=True)
                 mode = "GOAL REACHED"
                 self._render_and_show_debug(frame, drivable_corridor, left_profile, right_profile,
                                             mid_profile, centerline_pts, None, None,
@@ -1133,8 +1288,18 @@ class LaneBevCarrotNode(Node):
                 return
 
             # Proximity Zone: snap carrot to final goal
-            proximity_threshold = max(self._goal_tol * 2.0, self._carrot_dist * 0.8, 3.0)
-            if dist_to_goal < proximity_threshold:
+            proximity_threshold = max(self._goal_tol * 2.0, self._carrot_dist * 0.8, self._final_snap_dist)
+            # Goal is level with or behind the robot (lane passes it off to the side): lock on now,
+            # otherwise lane carrots keep running past the goal.
+            goal_abeam = along <= 0.5 and dist_to_goal < self._final_abeam_max
+            if not self._final_locked and (dist_to_goal < proximity_threshold or goal_abeam):
+                self.get_logger().info(
+                    f'Locking onto final goal ({gx:.2f}, {gy:.2f}): dist={dist_to_goal:.2f}m '
+                    f'ahead={along:.2f}m ({"goal level/behind" if goal_abeam and dist_to_goal >= proximity_threshold else "within snap zone"})')
+            if dist_to_goal < proximity_threshold or goal_abeam or self._final_locked:
+                # Once inside the zone, stay locked on the final goal: never go back to lane
+                # carrots for this goal (prevents carrots running ahead after an overshoot).
+                self._final_locked = True
                 carrot = (gx, gy)
                 target_cam_px = self._map_to_cam_px(gx, gy, cam_pos, R_cam)
                 mode = "PROXIMITY_SNAP"

@@ -39,8 +39,8 @@ controller_server:
 
     goal_checker:
       plugin: "nav2_controller::SimpleGoalChecker"
-      xy_goal_tolerance: 0.35
-      yaw_goal_tolerance: 0.8
+      xy_goal_tolerance: 0.5        # Below lane_bev_carrot handover (0.85 m) so carrots hand over without stopping; final goal stop (1.0 m) is done by lane_bev_carrot
+      yaw_goal_tolerance: 3.14      # Ignore heading at goal: stop as soon as within xy tolerance (prevents creeping past while aligning)
       stateful: True
 
     FollowPath:

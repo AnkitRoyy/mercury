@@ -101,7 +101,7 @@ def generate_launch_description():
             'use_sim_time':          use_sim_time,
             'use_carrot':            ParameterValue(LaunchConfiguration('use_carrot'), value_type=bool),
             'carrot_dist_m':         2.5,
-            'goal_tolerance':        0.35,
+            'goal_tolerance':        1.0,
             'publish_rate':          8.0,
             'allow_standalone_nn':   False,
             'mask_stale_sec':        1.5,
