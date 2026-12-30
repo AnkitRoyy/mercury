@@ -33,6 +33,7 @@ from simulation.eval_harness import (
     load_resume_keys,
     save_episode_log,
     scenario_start_pose,
+    start_sim_with_retries,
 )
 from simulation.lane_fault_node import LaneFaultNode
 from simulation.scenario_gen import (
@@ -210,6 +211,7 @@ def test_cleanup_regex_matches_sim_procs_not_shell():
     assert _SIM_PROC_RE.search('python3 /ws/mercury/install/lane_memory/lib/lane_memory/lane_memory_node')
     assert _SIM_PROC_RE.search('gz sim -r -s mercury.sdf')
     assert _SIM_PROC_RE.search('/ws/mercury/install/lane_memory/lib/lane_memory/clock_throttle')
+    assert _SIM_PROC_RE.search('/opt/ros/humble/lib/controller_manager/spawner joint_state_broadcaster')
     assert not _SIM_PROC_RE.search('pytest src/simulation/test/test_eval_and_scenarios.py')
     assert not _SIM_PROC_RE.search('/bin/bash -c echo hello')
 
@@ -319,3 +321,30 @@ def test_balanced_order_episode_logs_and_kmax_diag(tmp_path):
     assert core.eviction_events == 1
     assert core.max_dfut_vs_noinf_changed == 1
     assert core.dfut_vs_noinf_events == 1
+
+
+def test_startup_retries_and_no_retry_on_exhaustion():
+    # Succeeds on 3rd attempt (initial + 2 retries), calling cleanup after each failure
+    attempts, cleanups, logs = [], [], []
+    def _start_ok_on_3(a):
+        attempts.append(a)
+        if a < 3:
+            raise RuntimeError(f'timeout {a}')
+        return f'handle_{a}'
+
+    handle, used = start_sim_with_retries(
+        _start_ok_on_3, lambda: cleanups.append(1), max_retries=2, log_fn=logs.append,
+    )
+    assert handle == 'handle_3' and used == 3
+    assert attempts == [1, 2, 3] and len(cleanups) == 2
+    assert any('STARTUP OK' in m for m in logs)
+
+    # Exhausts at exactly 3 attempts (never loops forever)
+    attempts2, cleanups2 = [], []
+    with pytest.raises(RuntimeError, match='after 3 attempts'):
+        start_sim_with_retries(
+            lambda a: (attempts2.append(a), (_ for _ in ()).throw(RuntimeError('boom')))[1],
+            lambda: cleanups2.append(1),
+            max_retries=2,
+        )
+    assert attempts2 == [1, 2, 3] and len(cleanups2) == 3

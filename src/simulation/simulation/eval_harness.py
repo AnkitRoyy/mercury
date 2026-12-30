@@ -17,6 +17,7 @@ Supports:
 import argparse
 import csv
 import datetime
+import json
 import math
 import os
 import random
@@ -35,8 +36,9 @@ from builtin_interfaces.msg import Time as TimeMsg
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
 from lane_memory_msgs.msg import LaneInfluence, LaneSegmentArray
 from nav2_msgs.action import NavigateToPose
+from nav2_msgs.msg import SpeedLimit
 from nav2_msgs.srv import ClearEntireCostmap
-from nav_msgs.msg import Odometry
+from nav_msgs.msg import OccupancyGrid, Odometry, Path as NavPath
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 from rcl_interfaces.srv import SetParameters
 from rclpy.action import ActionClient
@@ -130,6 +132,28 @@ def save_episode_log(ep_log_dir: str, stem: str, sim_chunk: str, extra_lines: Li
     return path
 
 
+def start_sim_with_retries(start_once_fn, cleanup_fn, max_retries: int = 2,
+                           log_fn=None) -> Tuple[object, int]:
+    """Start sim stack with at most max_retries restarts on startup failure (never retries robot failures)."""
+    total = max(1, 1 + int(max_retries))
+    last_err: Optional[Exception] = None
+    for attempt in range(1, total + 1):
+        try:
+            handle = start_once_fn(attempt)
+            if attempt > 1 and log_fn is not None:
+                log_fn(f'[STARTUP OK] succeeded on attempt {attempt}/{total}')
+            return handle, attempt
+        except Exception as exc:
+            last_err = exc
+            if log_fn is not None:
+                log_fn(f'[STARTUP FAIL] attempt {attempt}/{total}: {exc}')
+            cleanup_fn()
+            if attempt < total:
+                if log_fn is not None:
+                    log_fn(f'[STARTUP RETRY] restarting simulator ({attempt}/{max_retries})')
+    raise RuntimeError(f'Sim stack failed to start after {total} attempts: {last_err}')
+
+
 def load_resume_keys(out_path: str) -> set:
     """Return completed (policy, scenario, seed, notes_key) tuples already saved in CSV."""
     keys = set()
@@ -183,6 +207,11 @@ class EvalHarnessNode(Node):
         self._ep_tg: Optional[TrackGeometry] = None
         self._ep_fault_modes: set = set()
         self._ep_mem_diag: str = ''
+        self._last_cmd_raw: Optional[Twist] = None
+        self._last_cmd_out: Optional[Twist] = None
+        self._last_speed_limit: float = 100.0
+        self._last_plan: Optional[NavPath] = None
+        self._last_local_cm: Optional[OccupancyGrid] = None
         self.watch_obs: Optional[WatchObserver] = None
 
         self.create_subscription(Odometry, '/ground_truth/odom', self._gt_cb, best)
@@ -191,6 +220,11 @@ class EvalHarnessNode(Node):
         self.create_subscription(LaneSegmentArray, '/lane_memory/segments', self._seg_cb, rel)
         self.create_subscription(String, '/lane_fault/status', self._flt_status_cb, rel)
         self.create_subscription(String, '/lane_memory/diag', self._mem_diag_cb, rel)
+        self.create_subscription(Twist, '/cmd_vel_raw', self._cmd_raw_cb, best)
+        self.create_subscription(Twist, '/cmd_vel', self._cmd_out_cb, best)
+        self.create_subscription(SpeedLimit, '/speed_limit', self._spd_lim_cb, rel)
+        self.create_subscription(NavPath, '/plan', self._plan_cb, rel)
+        self.create_subscription(OccupancyGrid, '/local_costmap/costmap', self._cm_cb, rel)
 
         self.nav_client = ActionClient(self, NavigateToPose, 'navigate_to_pose')
         self.ekf_pose_pub = self.create_publisher(PoseWithCovarianceStamped, '/set_pose', 5)
@@ -256,6 +290,129 @@ class EvalHarnessNode(Node):
             return
         with self._lock:
             self._ep_mem_diag = m.data or ''
+
+    def _cmd_raw_cb(self, m):
+        with self._lock:
+            self._last_cmd_raw = m
+
+    def _cmd_out_cb(self, m):
+        with self._lock:
+            self._last_cmd_out = m
+
+    def _spd_lim_cb(self, m):
+        with self._lock:
+            self._last_speed_limit = float(m.speed_limit) if m.percentage else float(m.speed_limit)
+
+    def _plan_cb(self, m):
+        with self._lock:
+            self._last_plan = m
+
+    def _cm_cb(self, m):
+        with self._lock:
+            self._last_local_cm = m
+
+    def _snapshot_trace_tick(self, sim_t: float) -> Dict:
+        """Read-only per-tick diagnostic snapshot (zero effect on control or memory)."""
+        with self._lock:
+            gt = self.gt_odom
+            ekf = self.ekf_odom
+            cr = self._last_cmd_raw
+            co = self._last_cmd_out
+            slim = self._last_speed_limit
+            plan = self._last_plan
+            cm = self._last_local_cm
+            segs_msg = self.segs[-1] if self.segs else None
+
+        def _pose(o):
+            if o is None:
+                return None
+            p = o.pose.pose.position
+            return [round(p.x, 3), round(p.y, 3), round(_quat_to_yaw(o.pose.pose.orientation), 3)]
+
+        def _tw(t):
+            return None if t is None else [round(t.linear.x, 4), round(t.angular.z, 4)]
+
+        gt_p = _pose(gt)
+        ekf_p = _pose(ekf)
+        cr_v = _tw(cr)
+        co_v = _tw(co)
+
+        zero_src = 'none'
+        if cr_v is not None and abs(cr_v[0]) < 1e-3 and abs(cr_v[1]) < 1e-2:
+            zero_src = 'nav2_raw_zero'
+        elif co_v is not None and abs(co_v[0]) < 1e-3 and abs(co_v[1]) < 1e-2:
+            zero_src = 'safety_filter_zero' if (cr_v is not None and (abs(cr_v[0]) >= 1e-3 or abs(cr_v[1]) >= 1e-2)) else 'cmd_out_zero'
+
+        plan_info = None
+        if plan is not None and plan.poses:
+            p0 = plan.poses[0].pose.position
+            p1 = plan.poses[-1].pose.position
+            plan_info = {'n': len(plan.poses), 'p0': [round(p0.x, 2), round(p0.y, 2)], 'p1': [round(p1.x, 2), round(p1.y, 2)]}
+
+        cm_info = None
+        if cm is not None and ekf_p is not None and cm.info.width > 0 and cm.info.height > 0:
+            res = float(cm.info.resolution)
+            ox = float(cm.info.origin.position.x)
+            oy = float(cm.info.origin.position.y)
+            gw, gh = int(cm.info.width), int(cm.info.height)
+            rx, ry = ekf_p[0], ekf_p[1]
+            c_r = int(math.floor((rx - ox) / res))
+            r_r = int(math.floor((ry - oy) / res))
+            center_val = int(cm.data[r_r * gw + c_r]) if (0 <= c_r < gw and 0 <= r_r < gh) else None
+            # Scan 1.0 m half-window around robot for lethal/inscribed cells
+            rad_c = max(1, int(round(1.0 / res)))
+            c0, c1 = max(0, c_r - rad_c), min(gw - 1, c_r + rad_c)
+            r0, r1 = max(0, r_r - rad_c), min(gh - 1, r_r + rad_c)
+            lethal_cnt = 0
+            min_ld = 99.0
+            for rr in range(r0, r1 + 1):
+                base = rr * gw
+                wy = oy + (rr + 0.5) * res
+                for cc in range(c0, c1 + 1):
+                    v = cm.data[base + cc]
+                    if v >= 99:
+                        lethal_cnt += 1
+                        wx = ox + (cc + 0.5) * res
+                        d = math.hypot(wx - rx, wy - ry)
+                        if d < min_ld:
+                            min_ld = d
+            cm_info = {'under': center_val, 'lethal_1m': lethal_cnt, 'min_lethal_m': round(min_ld, 3) if min_ld < 90 else None}
+
+        seg_info = None
+        if segs_msg is not None:
+            sl = segs_msg.segments
+            near_l = near_r = 99.0
+            samples = []
+            for s in sl:
+                mx = 0.5 * (s.start.x + s.end.x)
+                my = 0.5 * (s.start.y + s.end.y)
+                if ekf_p is not None:
+                    d = math.hypot(mx - ekf_p[0], my - ekf_p[1])
+                    if int(s.side) == 0 and d < near_l:
+                        near_l = d
+                    elif int(s.side) == 1 and d < near_r:
+                        near_r = d
+                if len(samples) < 6:
+                    samples.append([int(s.side), round(mx, 2), round(my, 2), round(s.existence_prob, 2), round(s.sigma_m, 2)])
+            seg_info = {
+                'n': len(sl),
+                'near_l': round(near_l, 2) if near_l < 90 else None,
+                'near_r': round(near_r, 2) if near_r < 90 else None,
+                's': samples,
+            }
+
+        return {
+            't': round(sim_t, 2),
+            'gt': gt_p,
+            'ekf': ekf_p,
+            'cmd_raw': cr_v,
+            'cmd_out': co_v,
+            'spd_lim': round(slim, 1),
+            'zero_src': zero_src,
+            'plan': plan_info,
+            'cm': cm_info,
+            'segs': seg_info,
+        }
 
     def _clk_cb(self, m):
         self._sim_sec = m.clock.sec + m.clock.nanosec * 1e-9
@@ -435,6 +592,7 @@ class EvalHarnessNode(Node):
         enable_faults: bool = True,
         random_scenario: Optional[RandomScenario] = None,
         ep_log_dir: Optional[str] = None,
+        trace_dir: Optional[str] = None,
     ) -> Dict:
         if random_scenario is not None:
             sx, sy, syaw = random_scenario.start
@@ -485,6 +643,11 @@ class EvalHarnessNode(Node):
             self._ep_last_gt_s = -1e9
             self._ep_fault_modes.clear()
             self._ep_mem_diag = ''
+            self._last_cmd_raw = None
+            self._last_cmd_out = None
+            self._last_speed_limit = 100.0
+            self._last_plan = None
+            self._last_local_cm = None
             self._ep_active = True
 
         assert self.nav_client.wait_for_server(timeout_sec=10.0)
@@ -515,12 +678,17 @@ class EvalHarnessNode(Node):
 
         last_seg_t: Optional[float] = None
         last_watch_wall = 0.0
+        last_trace_sim = -1e9
+        trace_lines: List[str] = []
         false_lane_time = 0.0
         false_logged = False
         ep_diag_lines: List[str] = []
         while not rf.done() and (self.sim_now() - sim_start) < timeout_sim_sec:
             time.sleep(0.05)
             now_s = self.sim_now()
+            if trace_dir and (now_s - last_trace_sim) >= 0.5:
+                last_trace_sim = now_s
+                trace_lines.append(json.dumps(self._snapshot_trace_tick(now_s - sim_start)))
             with self._lock:
                 latest = self.segs[-1] if self.segs else None
                 gt_snap = self.gt_odom
@@ -603,6 +771,19 @@ class EvalHarnessNode(Node):
         if ep_log_dir:
             tag = f'{policy}_{scenario}_s{seed}_{ablation}{"" if enable_faults else "_off"}'
             ep_log_path = save_episode_log(ep_log_dir, tag, chunk, ep_diag_lines)
+        if trace_dir and trace_lines:
+            os.makedirs(trace_dir, exist_ok=True)
+            tag = f'{policy}_{scenario}_s{seed}_{ablation}{"" if enable_faults else "_off"}'
+            tpath = os.path.join(trace_dir, f'{tag}_a1.jsonl')
+            attempt = 1
+            while os.path.exists(tpath):
+                attempt += 1
+                tpath = os.path.join(trace_dir, f'{tag}_a{attempt}.jsonl')
+            # Annotate blind_stop if lane_memory canceled the active goal due to blind distance
+            if 'exceeded max_blind_stop_dist_m' in chunk:
+                trace_lines.append(json.dumps({'event': 'blind_stop'}))
+            with open(tpath, 'w', encoding='utf-8') as tf:
+                tf.write('\n'.join(trace_lines) + '\n')
 
         return {
             'policy': policy,
@@ -634,7 +815,7 @@ _SIM_PROC_RE = re.compile(
     r'bt_navigator|behavior_server|lifecycle_manager|lib/perception/lane_costmap|'
     r'__node:=lane_costmap|lane_memory_node|cmd_safety_node|lane_fault_node|'
     r'ekf_node|navsat_transform|robot_state_publisher|static_transform_publisher|'
-    r'gps_relay|twist_to_stamped|lane_bev_carrot|ros2 launch'
+    r'gps_relay|twist_to_stamped|lane_bev_carrot|spawner|ros2 launch'
 )
 
 
@@ -695,6 +876,8 @@ def main(args=None):
                         help='Iterate outer loop by seed with deterministic shuffled policy order')
     parser.add_argument('--ep-log-dir', default=None,
                         help='Directory for per-episode controller/sim logs (default: <out_dir>/logs)')
+    parser.add_argument('--trace-dir', default=None,
+                        help='Optional directory for read-only per-tick JSONL diagnostic traces')
     parser.add_argument('--calibrate-drift', action='store_true')
     parsed, _ = parser.parse_known_args()
 
@@ -720,9 +903,17 @@ def main(args=None):
         pass
 
     log_path = '/tmp/eval_harness_watch_sim.log' if parsed.watch else '/tmp/eval_harness_sim.log'
-    _kill_sim_procs()
-    time.sleep(0.5)
-    log_f = open(log_path, 'w')
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    ep_log_dir = parsed.ep_log_dir or os.path.join(os.path.dirname(os.path.abspath(out_path)), 'logs')
+    os.makedirs(ep_log_dir, exist_ok=True)
+    startup_log_path = os.path.join(ep_log_dir, 'startup_events.log')
+
+    def _log_startup(msg: str):
+        line = f'{datetime.datetime.now().isoformat(timespec="seconds")} {msg}'
+        print(line, flush=True)
+        with open(startup_log_path, 'a', encoding='utf-8') as sf:
+            sf.write(line + '\n')
+
     launch_cmd = [
         'ros2', 'launch', 'bringup', 'bringup_sim.launch.py',
         f'headless:={"false" if parsed.watch else "true"}',
@@ -731,28 +922,71 @@ def main(args=None):
     ]
     if parsed.watch:
         launch_cmd.extend(['use_rviz:=true', 'show_carrot_window:=false', 'rviz_config:=watch.rviz'])
-    proc = subprocess.Popen(
-        launch_cmd,
-        stdout=log_f, stderr=subprocess.STDOUT, preexec_fn=os.setsid,
-    )
 
-    try:
-        rclpy.init()
-        node = EvalHarnessNode()
-        spin_thread = threading.Thread(target=rclpy.spin, args=(node,), daemon=True)
-        spin_thread.start()
-        tg = TrackGeometry()
-        if parsed.watch:
-            node.watch_obs = WatchObserver(node, tg.stripe_segments())
+    active_proc = {'proc': None, 'log_f': None}
 
+    def _stop_sim():
+        p = active_proc.get('proc')
+        if p is not None:
+            try:
+                os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+                p.wait(timeout=5)
+            except Exception:
+                try:
+                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+                except Exception:
+                    pass
+            active_proc['proc'] = None
+        lf = active_proc.get('log_f')
+        if lf is not None:
+            try:
+                lf.close()
+            except Exception:
+                pass
+            active_proc['log_f'] = None
+        _kill_sim_procs()
+
+    rclpy.init()
+    node = EvalHarnessNode()
+    spin_thread = threading.Thread(target=rclpy.spin, args=(node,), daemon=True)
+    spin_thread.start()
+    tg = TrackGeometry()
+    if parsed.watch:
+        node.watch_obs = WatchObserver(node, tg.stripe_segments())
+
+    def _start_sim_once(attempt: int):
+        _stop_sim()
+        # Allow DDS/gz_ros2_control endpoints to clear between restarts (proven response-timeout race)
+        time.sleep(1.5)
+        with node._lock:
+            node.segs.clear()
+            node.infs.clear()
+        lf = open(log_path, 'w')
+        p = subprocess.Popen(
+            launch_cmd,
+            stdout=lf, stderr=subprocess.STDOUT, preexec_fn=os.setsid,
+        )
+        active_proc['proc'] = p
+        active_proc['log_f'] = lf
         t0 = time.monotonic()
         wait_limit = 60.0 if parsed.watch else 45.0
         while time.monotonic() - t0 < wait_limit:
             time.sleep(0.2)
             if node.segs and node.nav_client.server_is_ready() and node.mem_param_cli.service_is_ready():
-                break
-        assert node.segs and node.nav_client.server_is_ready(), 'Sim stack failed to start'
-        node.spin_sim(6.0)
+                node.spin_sim(6.0)
+                return p
+        raise RuntimeError(
+            f'Sim stack failed to start (segs={bool(node.segs)}, '
+            f'nav={node.nav_client.server_is_ready()}, '
+            f'mem={node.mem_param_cli.service_is_ready()})'
+        )
+
+    try:
+        try:
+            start_sim_with_retries(_start_sim_once, _stop_sim, max_retries=2, log_fn=_log_startup)
+        except RuntimeError as exc:
+            _log_startup(f'[STARTUP ABORT] {exc}')
+            raise SystemExit(1)
 
         if parsed.calibrate_drift:
             node.calibrate_drift()
@@ -767,8 +1001,6 @@ def main(args=None):
         date_str = datetime.date.today().isoformat()
         enable_faults = not parsed.faults_off
 
-        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-        ep_log_dir = parsed.ep_log_dir or os.path.join(os.path.dirname(os.path.abspath(out_path)), 'logs')
         schedule: List[Tuple[str, str, int]] = []
         if parsed.balanced:
             for seed in seeds:
@@ -804,6 +1036,7 @@ def main(args=None):
                         enable_faults=enable_faults,
                         random_scenario=rand_sc,
                         ep_log_dir=ep_log_dir,
+                        trace_dir=parsed.trace_dir,
                     )
                 except Exception as exc:
                     print(f'[CRASH {policy}_{scen_label}_s{seed}] {exc}', flush=True)
@@ -836,16 +1069,7 @@ def main(args=None):
             rclpy.shutdown()
         except Exception:
             pass
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            proc.wait(timeout=5)
-        except Exception:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except Exception:
-                pass
-        _kill_sim_procs()
-        log_f.close()
+        _stop_sim()
 
 
 if __name__ == '__main__':
