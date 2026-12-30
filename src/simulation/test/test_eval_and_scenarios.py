@@ -25,15 +25,22 @@ from lane_memory.memory_core import (
 )
 from simulation.eval_harness import (
     CSV_FIELDS,
+    NAV2_LIFECYCLE_NODES,
+    StartupError,
     _SIM_PROC_RE,
     balanced_policy_order,
     build_csv_row,
     count_mppi_failures,
+    ekf_matches_pose,
+    evaluate_completion,
     has_false_segment,
+    is_nav2_startup_glitch,
     load_resume_keys,
+    run_episode_with_startup_retries,
     save_episode_log,
     scenario_start_pose,
     start_sim_with_retries,
+    wait_for_nav2_active,
 )
 from simulation.lane_fault_node import LaneFaultNode
 from simulation.scenario_gen import (
@@ -348,3 +355,132 @@ def test_startup_retries_and_no_retry_on_exhaustion():
             max_retries=2,
         )
     assert attempts2 == [1, 2, 3] and len(cleanups2) == 3
+
+
+def test_evaluate_completion_and_resume_with_telemetry(tmp_path):
+    from action_msgs.msg import GoalStatus
+
+    assert evaluate_completion(GoalStatus.STATUS_SUCCEEDED, 0.42, max_goal_dist_m=1.0) == (1, False)
+    assert evaluate_completion(GoalStatus.STATUS_SUCCEEDED, 1.00, max_goal_dist_m=1.0) == (1, False)
+    # Fake 0.3s T1 success at 6.59m away from goal
+    assert evaluate_completion(GoalStatus.STATUS_SUCCEEDED, 6.59, max_goal_dist_m=1.0) == (0, True)
+    # EKF-drifted T10 success where GT stopped at box (3.77m vs 7.5m)
+    assert evaluate_completion(GoalStatus.STATUS_SUCCEEDED, 3.74, max_goal_dist_m=1.0) == (0, True)
+    assert evaluate_completion(GoalStatus.STATUS_SUCCEEDED, None, max_goal_dist_m=1.0) == (0, True)
+    # Normal Nav2 abort is not a false success
+    assert evaluate_completion(GoalStatus.STATUS_ABORTED, 3.5, max_goal_dist_m=1.0) == (0, False)
+
+    csv_file = tmp_path / 'eval_tel.csv'
+    row = build_csv_row('prob_kl_future', 'T1', 100, 'none', '0df4443', '2026-12-30', {
+        'policy': 'prob_kl_future', 'scenario': 'T1', 'seed': 100, 'crossings': 0,
+        'max_crossing_m': 0.0, 'completed': 1, 'avg_speed_mps': 0.116,
+        'false_lane_time_s': 0.0, 'mppi_failures': 0, 'critic_ms_median': 0.3,
+        'critic_ms_p95': 0.9, 'missed_deadlines_pct': 0.0, 'real_time_factor': 0.97,
+        'notes': 'ablation=none;faults_seen=none;mem_diag=pre_kmax_max=10|evictions=0|dfut_diff_max=0|dfut_diff_events=0;gt_goal_d=0.450;ekf_goal_d=0.440;ekf_err_max=0.050;sim_dt=53.00;reset_err=0.005/0.005',
+    })
+    with open(csv_file, 'w', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+        w.writeheader()
+        w.writerow(row)
+    assert ('prob_kl_future', 'T1', 100, 'ablation=none') in load_resume_keys(str(csv_file))
+
+
+def test_nav2_startup_glitch_detection():
+    # Triggers ONLY on <1.5s startup glitches (0-pose plan or false success)
+    assert is_nav2_startup_glitch(0.36, 'ERROR: Resulting plan has 0 poses in it.', False)
+    assert is_nav2_startup_glitch(0.30, 'Reached the goal!', True)
+    # Never retries normal aborts, stalls, or late false successes
+    assert not is_nav2_startup_glitch(60.5, 'Resulting plan has 0 poses in it.', False)
+    assert not is_nav2_startup_glitch(0.5, 'Failed to make progress', False)
+    assert not is_nav2_startup_glitch(82.0, 'Reached the goal!', True)
+
+
+def test_wait_for_nav2_active_and_ekf_pose_check():
+    from lifecycle_msgs.msg import State as LifecycleState
+
+    active = int(LifecycleState.PRIMARY_STATE_ACTIVE)
+    inactive = int(LifecycleState.PRIMARY_STATE_INACTIVE)
+
+    # Transitions from inactive -> active on 2nd poll
+    calls = {n: 0 for n in NAV2_LIFECYCLE_NODES}
+    t = [0.0]
+
+    def _get_state_eventually(name):
+        calls[name] += 1
+        return active if calls[name] >= 2 else inactive
+
+    assert wait_for_nav2_active(
+        _get_state_eventually,
+        timeout_sec=5.0,
+        poll_sec=0.5,
+        time_fn=lambda: t[0],
+        sleep_fn=lambda dt: t.__setitem__(0, t[0] + dt),
+    )
+    assert all(c == 2 for c in calls.values())
+
+    # Raises StartupError if any lifecycle node stays inactive past timeout
+    t2 = [0.0]
+    with pytest.raises(StartupError, match='not active'):
+        wait_for_nav2_active(
+            lambda n: inactive if n == 'bt_navigator' else active,
+            timeout_sec=1.0,
+            poll_sec=0.5,
+            time_fn=lambda: t2[0],
+            sleep_fn=lambda dt: t2.__setitem__(0, t2[0] + dt),
+        )
+
+    # EKF start pose verification
+    assert ekf_matches_pose((1.02, -0.49, 0.01), 1.0, -0.5, 0.0)
+    assert not ekf_matches_pose((0.0, 0.0, 0.0), 1.0, -0.5, 0.0)
+    assert not ekf_matches_pose((0.0, 0.0, 0.0), -0.09, 0.09, -0.06)
+    assert not ekf_matches_pose((1.0, -0.5, 0.2), 1.0, -0.5, 0.0)
+    assert not ekf_matches_pose(None, 0.0, 0.0, 0.0)
+
+
+def test_run_episode_with_startup_retries_and_no_post_drive_retry():
+    # 1. Pre-drive StartupError (Nav2 inactive / EKF mismatch / goal rejected) restarts max 2x and succeeds
+    starts, stops, logs, runs = [], [], [], [0]
+
+    def _run_ok_on_3():
+        runs[0] += 1
+        if runs[0] == 1:
+            raise StartupError('Nav2 lifecycle nodes not active')
+        if runs[0] == 2:
+            raise StartupError('EKF pose did not match start pose')
+        return {'completed': 1}
+
+    res, err = run_episode_with_startup_retries(
+        lambda a: starts.append(a), _run_ok_on_3, lambda: stops.append(1),
+        max_restarts=2, log_fn=logs.append,
+    )
+    assert res == {'completed': 1} and err is None
+    assert starts == [1, 2, 3] and len(stops) == 2
+    assert any('STARTUP OK' in m for m in logs)
+
+    # 2. Exhausting max 2 restarts returns (None, err) to mark invalid without aborting suite
+    starts2, stops2, logs2 = [], [], []
+    res2, err2 = run_episode_with_startup_retries(
+        lambda a: starts2.append(a),
+        lambda: (_ for _ in ()).throw(StartupError('NavigateToPose goal rejected')),
+        lambda: stops2.append(1),
+        max_restarts=2, log_fn=logs2.append,
+    )
+    assert res2 is None and 'goal rejected' in err2
+    assert starts2 == [1, 2, 3] and len(stops2) == 3
+    assert any('INVALID RUN' in m for m in logs2)
+
+    # 3. Non-StartupError (after driving starts) is NEVER retried
+    starts3, stops3 = [], []
+    with pytest.raises(RuntimeError, match='mid-drive failure'):
+        run_episode_with_startup_retries(
+            lambda a: starts3.append(a),
+            lambda: (_ for _ in ()).throw(RuntimeError('mid-drive failure')),
+            lambda: stops3.append(1),
+            max_restarts=2,
+        )
+    assert starts3 == [1] and len(stops3) == 0
+
+    # 4. Source code must not contain any post-drive infra_glitch retry loop
+    import simulation.eval_harness as eh
+    src = inspect.getsource(eh.main)
+    assert ';infra_glitch=1' not in src

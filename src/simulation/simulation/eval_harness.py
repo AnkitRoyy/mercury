@@ -25,6 +25,7 @@ import re
 import signal
 import statistics
 import subprocess
+import sys
 import threading
 import time
 from typing import Dict, List, Optional, Tuple
@@ -35,6 +36,8 @@ from action_msgs.msg import GoalStatus
 from builtin_interfaces.msg import Time as TimeMsg
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
 from lane_memory_msgs.msg import LaneInfluence, LaneSegmentArray
+from lifecycle_msgs.msg import State as LifecycleState
+from lifecycle_msgs.srv import GetState
 from nav2_msgs.action import NavigateToPose
 from nav2_msgs.msg import SpeedLimit
 from nav2_msgs.srv import ClearEntireCostmap
@@ -44,6 +47,7 @@ from rcl_interfaces.srv import SetParameters
 from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+from robot_localization.srv import SetPose
 from rosgraph_msgs.msg import Clock
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
@@ -154,6 +158,104 @@ def start_sim_with_retries(start_once_fn, cleanup_fn, max_retries: int = 2,
     raise RuntimeError(f'Sim stack failed to start after {total} attempts: {last_err}')
 
 
+def evaluate_completion(goal_status: int, gt_goal_dist_m: Optional[float],
+                        max_goal_dist_m: float = 1.0) -> Tuple[int, bool]:
+    """Return (completed, false_success) requiring both Nav2 SUCCEEDED and GT pose within max_goal_dist_m."""
+    if goal_status != GoalStatus.STATUS_SUCCEEDED:
+        return 0, False
+    if gt_goal_dist_m is None or not math.isfinite(gt_goal_dist_m):
+        return 0, True
+    if gt_goal_dist_m > max_goal_dist_m:
+        return 0, True
+    return 1, False
+
+
+def is_nav2_startup_glitch(sim_dt: float, log_chunk: str, false_success: bool) -> bool:
+    """True iff Nav2 aborted/falsely-succeeded at episode start before motion (stale plan/state glitch)."""
+    if sim_dt >= 1.5:
+        return False
+    if false_success:
+        return True
+    return 'Resulting plan has 0 poses in it.' in (log_chunk or '')
+
+
+NAV2_LIFECYCLE_NODES = ('planner_server', 'controller_server', 'bt_navigator', 'behavior_server')
+
+
+class StartupError(RuntimeError):
+    """Raised only BEFORE the robot starts driving (Nav2 inactive, EKF mismatch, or goal rejected)."""
+
+
+def ekf_matches_pose(ekf_pose: Optional[Tuple[float, float, float]],
+                     x: float, y: float, yaw: float,
+                     max_pos_err_m: float = 0.10,
+                     max_yaw_err_rad: float = 0.05) -> bool:
+    """True iff EKF pose matches target start pose within position and yaw tolerances."""
+    if ekf_pose is None:
+        return False
+    ex, ey, eyaw = ekf_pose
+    return (math.hypot(ex - x, ey - y) < max_pos_err_m
+            and abs(_angle_diff(eyaw, yaw)) < max_yaw_err_rad)
+
+
+def wait_for_nav2_active(get_state_fn,
+                         nodes: Tuple[str, ...] = NAV2_LIFECYCLE_NODES,
+                         timeout_sec: float = 20.0,
+                         poll_sec: float = 0.25,
+                         time_fn=time.monotonic,
+                         sleep_fn=time.sleep) -> bool:
+    """Poll Nav2 lifecycle nodes until all report PRIMARY_STATE_ACTIVE, or raise StartupError."""
+    active_id = int(LifecycleState.PRIMARY_STATE_ACTIVE)
+    deadline = time_fn() + timeout_sec
+    last_states: Dict[str, Optional[int]] = {n: None for n in nodes}
+    while True:
+        all_active = True
+        for n in nodes:
+            st = get_state_fn(n)
+            last_states[n] = st
+            if st != active_id:
+                all_active = False
+        if all_active:
+            return True
+        if time_fn() >= deadline:
+            raise StartupError(f'Nav2 lifecycle nodes not active before goal: {last_states}')
+        sleep_fn(poll_sec)
+
+
+def run_episode_with_startup_retries(start_sim_fn, run_once_fn, stop_sim_fn,
+                                     max_restarts: int = 2,
+                                     log_fn=None) -> Tuple[Optional[Dict], Optional[str]]:
+    """Run one episode with up to max_restarts simulator restarts on pre-drive StartupError only.
+
+    Returns (res, None) on success, or (None, err_msg) if startup never succeeded (mark invalid).
+    Never retries any exception raised after the robot has started driving.
+    """
+    total = max(1, 1 + int(max_restarts))
+    last_err: Optional[str] = None
+    for attempt in range(1, total + 1):
+        try:
+            start_sim_fn(attempt)
+            res = run_once_fn()
+            if attempt > 1 and log_fn is not None:
+                log_fn(f'[STARTUP OK] run started on attempt {attempt}/{total}')
+            return res, None
+        except StartupError as exc:
+            last_err = str(exc)
+            if log_fn is not None:
+                log_fn(f'[STARTUP FAIL] attempt {attempt}/{total}: {last_err}')
+            stop_sim_fn()
+            if attempt < total:
+                if log_fn is not None:
+                    log_fn(f'[STARTUP RETRY] restarting simulator ({attempt}/{max_restarts})')
+    if log_fn is not None:
+        log_fn(f'[INVALID RUN] never started after {total} attempts: {last_err}')
+    return None, last_err
+
+
+def _angle_diff(a: float, b: float) -> float:
+    return math.atan2(math.sin(a - b), math.cos(a - b))
+
+
 def load_resume_keys(out_path: str) -> set:
     """Return completed (policy, scenario, seed, notes_key) tuples already saved in CSV."""
     keys = set()
@@ -192,6 +294,7 @@ class EvalHarnessNode(Node):
 
         self.gt_odom: Optional[Odometry] = None
         self.ekf_odom: Optional[Odometry] = None
+        self._wheel_odom_count: int = 0
         self.infs: List[LaneInfluence] = []
         self.segs: List[LaneSegmentArray] = []
         self._sim_sec: float = 0.0
@@ -207,6 +310,7 @@ class EvalHarnessNode(Node):
         self._ep_tg: Optional[TrackGeometry] = None
         self._ep_fault_modes: set = set()
         self._ep_mem_diag: str = ''
+        self._ep_max_ekf_err_m: float = 0.0
         self._last_cmd_raw: Optional[Twist] = None
         self._last_cmd_out: Optional[Twist] = None
         self._last_speed_limit: float = 100.0
@@ -216,6 +320,7 @@ class EvalHarnessNode(Node):
 
         self.create_subscription(Odometry, '/ground_truth/odom', self._gt_cb, best)
         self.create_subscription(Odometry, '/odometry/filtered', self._ekf_cb, best)
+        self.create_subscription(Odometry, '/odom', self._wheel_odom_cb, best)
         self.create_subscription(LaneInfluence, '/lane_memory/influence', self._inf_cb, rel)
         self.create_subscription(LaneSegmentArray, '/lane_memory/segments', self._seg_cb, rel)
         self.create_subscription(String, '/lane_fault/status', self._flt_status_cb, rel)
@@ -226,17 +331,94 @@ class EvalHarnessNode(Node):
         self.create_subscription(NavPath, '/plan', self._plan_cb, rel)
         self.create_subscription(OccupancyGrid, '/local_costmap/costmap', self._cm_cb, rel)
 
-        self.nav_client = ActionClient(self, NavigateToPose, 'navigate_to_pose')
         self.ekf_pose_pub = self.create_publisher(PoseWithCovarianceStamped, '/set_pose', 5)
         self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 5)
 
+        self.nav_client = None
+        self.mem_param_cli = None
+        self.cmd_param_cli = None
+        self.flt_param_cli = None
+        self.mem_reset_cli = None
+        self.flt_reset_cli = None
+        self.ekf_set_pose_cli = None
+        self.g_clear_cli = None
+        self.l_clear_cli = None
+        self.lifecycle_clis: Dict[str, object] = {}
+        self._recreate_clients()
+
+    def _recreate_clients(self):
+        """Destroy and recreate all service/action clients to avoid stale FastDDS endpoints across sim restarts."""
+        if getattr(self, 'nav_client', None) is not None:
+            try:
+                self.nav_client.destroy()
+            except Exception:
+                pass
+        for attr in (
+            'mem_param_cli', 'cmd_param_cli', 'flt_param_cli',
+            'mem_reset_cli', 'flt_reset_cli', 'ekf_set_pose_cli',
+            'g_clear_cli', 'l_clear_cli',
+        ):
+            old = getattr(self, attr, None)
+            if old is not None:
+                try:
+                    self.destroy_client(old)
+                except Exception:
+                    pass
+        for old in getattr(self, 'lifecycle_clis', {}).values():
+            try:
+                self.destroy_client(old)
+            except Exception:
+                pass
+        self.nav_client = ActionClient(self, NavigateToPose, 'navigate_to_pose')
         self.mem_param_cli = self.create_client(SetParameters, '/lane_memory/set_parameters')
         self.cmd_param_cli = self.create_client(SetParameters, '/cmd_safety/set_parameters')
         self.flt_param_cli = self.create_client(SetParameters, '/lane_fault_node/set_parameters')
         self.mem_reset_cli = self.create_client(Trigger, '/lane_memory/reset')
         self.flt_reset_cli = self.create_client(Trigger, '/lane_fault/reset')
+        self.ekf_set_pose_cli = self.create_client(SetPose, '/set_pose')
         self.g_clear_cli = self.create_client(ClearEntireCostmap, '/global_costmap/clear_entirely_global_costmap')
         self.l_clear_cli = self.create_client(ClearEntireCostmap, '/local_costmap/clear_entirely_local_costmap')
+        self.lifecycle_clis = {
+            name: self.create_client(GetState, f'/{name}/get_state')
+            for name in NAV2_LIFECYCLE_NODES
+        }
+
+    def get_lifecycle_state(self, node_name: str, timeout_wall: float = 2.0) -> Optional[int]:
+        cli = self.lifecycle_clis.get(node_name)
+        if cli is None or not cli.wait_for_service(timeout_sec=min(1.0, timeout_wall)):
+            return None
+        fut = cli.call_async(GetState.Request())
+        self.wait_future(fut, timeout_wall=timeout_wall)
+        if not fut.done() or fut.result() is None:
+            return None
+        return int(fut.result().current_state.id)
+
+    def wait_for_nav2_active(self, timeout_sec: float = 20.0) -> bool:
+        return wait_for_nav2_active(self.get_lifecycle_state, timeout_sec=timeout_sec)
+
+    def _refresh_client(self, cli):
+        """Recreate a single service client after a FastDDS None/timeout response."""
+        srv_type = getattr(cli, 'srv_type', None)
+        srv_name = getattr(cli, 'srv_name', None)
+        if srv_type is None or srv_name is None or not hasattr(self, 'create_client'):
+            return cli
+        try:
+            new_cli = self.create_client(srv_type, srv_name)
+        except Exception:
+            return cli
+        for attr in (
+            'mem_param_cli', 'cmd_param_cli', 'flt_param_cli',
+            'mem_reset_cli', 'flt_reset_cli', 'ekf_set_pose_cli',
+            'g_clear_cli', 'l_clear_cli',
+        ):
+            if getattr(self, attr, None) is cli:
+                setattr(self, attr, new_cli)
+                break
+        try:
+            self.destroy_client(cli)
+        except Exception:
+            pass
+        return new_cli
 
     def _gt_cb(self, m):
         with self._lock:
@@ -258,10 +440,19 @@ class EvalHarnessNode(Node):
                     self._ep_in_crossing = crossed
                     if pen > self._ep_max_cross_m:
                         self._ep_max_cross_m = pen
+                    if self.ekf_odom is not None:
+                        ep = self.ekf_odom.pose.pose.position
+                        ekf_err = math.hypot(p.x - ep.x, p.y - ep.y)
+                        if ekf_err > self._ep_max_ekf_err_m:
+                            self._ep_max_ekf_err_m = ekf_err
 
     def _ekf_cb(self, m):
         with self._lock:
             self.ekf_odom = m
+
+    def _wheel_odom_cb(self, _m):
+        with self._lock:
+            self._wheel_odom_count += 1
 
     def _inf_cb(self, m):
         with self._lock:
@@ -446,33 +637,57 @@ class EvalHarnessNode(Node):
         while (self.sim_now() - s0) < sim_sec and (time.monotonic() - t0) < timeout_wall:
             time.sleep(0.01)
 
-    def set_params(self, cli, kv: Dict):
-        assert cli.wait_for_service(timeout_sec=5.0)
-        req = SetParameters.Request()
-        for k, v in kv.items():
-            p = Parameter()
-            p.name = str(k)
-            if isinstance(v, bool):
-                p.value = ParameterValue(type=ParameterType.PARAMETER_BOOL, bool_value=v)
-            elif isinstance(v, int):
-                p.value = ParameterValue(type=ParameterType.PARAMETER_INTEGER, integer_value=v)
-            elif isinstance(v, float):
-                p.value = ParameterValue(type=ParameterType.PARAMETER_DOUBLE, double_value=v)
-            else:
-                p.value = ParameterValue(type=ParameterType.PARAMETER_STRING, string_value=str(v))
-            req.parameters.append(p)
-        fut = cli.call_async(req)
-        self.wait_future(fut)
-        for r in fut.result().results:
-            assert r.successful, r.reason
+    def set_params(self, cli, kv: Dict, retries: int = 3):
+        last_err = None
+        for attempt in range(retries):
+            if not cli.wait_for_service(timeout_sec=5.0):
+                last_err = RuntimeError(f'service {cli.srv_name} not ready')
+                continue
+            req = SetParameters.Request()
+            for k, v in kv.items():
+                p = Parameter()
+                p.name = str(k)
+                if isinstance(v, bool):
+                    p.value = ParameterValue(type=ParameterType.PARAMETER_BOOL, bool_value=v)
+                elif isinstance(v, int):
+                    p.value = ParameterValue(type=ParameterType.PARAMETER_INTEGER, integer_value=v)
+                elif isinstance(v, float):
+                    p.value = ParameterValue(type=ParameterType.PARAMETER_DOUBLE, double_value=v)
+                else:
+                    p.value = ParameterValue(type=ParameterType.PARAMETER_STRING, string_value=str(v))
+                req.parameters.append(p)
+            fut = cli.call_async(req)
+            self.wait_future(fut, timeout_wall=8.0)
+            res = fut.result() if fut.done() else None
+            if res is None:
+                last_err = RuntimeError(f'service {cli.srv_name} returned None (attempt {attempt + 1}/{retries})')
+                cli = self._refresh_client(cli)
+                time.sleep(0.3)
+                continue
+            for r in res.results:
+                assert r.successful, r.reason
+            return
+        raise last_err if last_err is not None else RuntimeError(f'set_params failed on {cli.srv_name}')
 
-    def call_trigger(self, cli):
-        assert cli.wait_for_service(timeout_sec=5.0)
-        fut = cli.call_async(Trigger.Request())
-        self.wait_future(fut)
-        assert fut.result().success
+    def call_trigger(self, cli, retries: int = 3):
+        last_err = None
+        for attempt in range(retries):
+            if not cli.wait_for_service(timeout_sec=5.0):
+                last_err = RuntimeError(f'service {cli.srv_name} not ready')
+                continue
+            fut = cli.call_async(Trigger.Request())
+            self.wait_future(fut, timeout_wall=8.0)
+            res = fut.result() if fut.done() else None
+            if res is None:
+                last_err = RuntimeError(f'service {cli.srv_name} returned None (attempt {attempt + 1}/{retries})')
+                cli = self._refresh_client(cli)
+                time.sleep(0.3)
+                continue
+            assert res.success, res.message
+            return
+        raise last_err if last_err is not None else RuntimeError(f'call_trigger failed on {cli.srv_name}')
 
-    def spawn_box(self, name: str, x: float, y: float, lx: float, ly: float, lz: float):
+    def spawn_box(self, name: str, x: float, y: float, lx: float, ly: float, lz: float) -> bool:
         sdf = (
             f'<?xml version="1.0"?><sdf version="1.9">'
             f'<model name="{name}"><static>true</static>'
@@ -483,48 +698,96 @@ class EvalHarnessNode(Node):
             f'</link></model></sdf>'
         )
         req = f'sdf: "{sdf.replace(chr(34), chr(92)+chr(34))}"'
-        subprocess.run(
-            ['gz', 'service', '-s', '/world/mercury_world/create',
-             '--reqtype', 'gz.msgs.EntityFactory', '--reptype', 'gz.msgs.Boolean',
-             '--timeout', '3000', '--req', req],
-            check=False, capture_output=True, text=True,
-        )
+        for _ in range(2):
+            cp = subprocess.run(
+                ['gz', 'service', '-s', '/world/mercury_world/create',
+                 '--reqtype', 'gz.msgs.EntityFactory', '--reptype', 'gz.msgs.Boolean',
+                 '--timeout', '3000', '--req', req],
+                check=False, capture_output=True, text=True,
+            )
+            if cp.returncode == 0 and 'true' in (cp.stdout or '').lower():
+                return True
+            self.spin_sim(0.3)
+        print(f'[WARN] spawn_box({name}) failed: rc={cp.returncode} out={cp.stdout.strip()} err={cp.stderr.strip()}', flush=True)
+        return False
 
-    def remove_entity(self, name: str):
+    def remove_entity(self, name: str) -> bool:
         req = f'name: "{name}" type: MODEL'
-        subprocess.run(
+        cp = subprocess.run(
             ['gz', 'service', '-s', '/world/mercury_world/remove',
              '--reqtype', 'gz.msgs.Entity', '--reptype', 'gz.msgs.Boolean',
              '--timeout', '3000', '--req', req],
             check=False, capture_output=True, text=True,
         )
+        return cp.returncode == 0 and 'true' in (cp.stdout or '').lower()
 
-    def reset_robot(self, x: float, y: float, yaw: float):
+    def _gt_pose_and_speed(self) -> Optional[Tuple[float, float, float, float, float]]:
+        with self._lock:
+            gt = self.gt_odom
+        if gt is None:
+            return None
+        p = gt.pose.pose.position
+        yaw = _quat_to_yaw(gt.pose.pose.orientation)
+        v = math.hypot(gt.twist.twist.linear.x, gt.twist.twist.linear.y)
+        w = abs(gt.twist.twist.angular.z)
+        return float(p.x), float(p.y), float(yaw), float(v), float(w)
+
+    def _ekf_pose(self) -> Optional[Tuple[float, float, float]]:
+        with self._lock:
+            ekf = self.ekf_odom
+        if ekf is None:
+            return None
+        p = ekf.pose.pose.position
+        return float(p.x), float(p.y), float(_quat_to_yaw(ekf.pose.pose.orientation))
+
+    def reset_robot(self, x: float, y: float, yaw: float,
+                    restore_slowdown: bool = True) -> Tuple[float, float]:
+        """Reset robot pose, EKF, lane memory, faults, and costmaps; return (gt_err_m, ekf_err_m)."""
+        # Suppress blind-stop goal cancellation during the teleport jump (restored right after /lane_memory/reset)
+        if self.mem_param_cli.service_is_ready():
+            self.set_params(self.mem_param_cli, {'enable_unseen_slowdown': False})
         zero = Twist()
-        for _ in range(4):
+        for _ in range(5):
             self.cmd_pub.publish(zero)
             self.spin_for(0.05)
         qz = math.sin(0.5 * yaw)
         qw = math.cos(0.5 * yaw)
         # Only teleport in Gazebo if robot is not already resting cleanly at target start pose
         need_tp = True
-        if self.gt_odom is not None:
-            gp = self.gt_odom.pose.pose.position
-            gyaw = _quat_to_yaw(self.gt_odom.pose.pose.orientation)
-            if math.hypot(gp.x - x, gp.y - y) < 0.15 and abs(math.atan2(math.sin(gyaw - yaw), math.cos(gyaw - yaw))) < 0.05:
+        gt_now = self._gt_pose_and_speed()
+        if gt_now is not None:
+            gx0, gy0, gyaw0, gv0, gw0 = gt_now
+            if (math.hypot(gx0 - x, gy0 - y) < 0.12
+                    and abs(_angle_diff(gyaw0, yaw)) < 0.05
+                    and gv0 < 0.02 and gw0 < 0.05):
                 need_tp = False
         if need_tp:
             req_str = (
-                f'name: "skid_steer_bot" position: {{x: {x} y: {y} z: 0.01}} '
+                f'name: "skid_steer_bot" position: {{x: {x} y: {y} z: 0.02}} '
                 f'orientation: {{x: 0 y: 0 z: {qz} w: {qw}}}'
             )
-            subprocess.run(
-                ['gz', 'service', '-s', '/world/mercury_world/set_pose',
-                 '--reqtype', 'gz.msgs.Pose', '--reptype', 'gz.msgs.Boolean',
-                 '--timeout', '3000', '--req', req_str],
-                check=True, capture_output=True, text=True,
-            )
-        for _ in range(3):
+            for tp_try in range(3):
+                self.cmd_pub.publish(zero)
+                subprocess.run(
+                    ['gz', 'service', '-s', '/world/mercury_world/set_pose',
+                     '--reqtype', 'gz.msgs.Pose', '--reptype', 'gz.msgs.Boolean',
+                     '--timeout', '3000', '--req', req_str],
+                    check=True, capture_output=True, text=True,
+                )
+                self.spin_sim(0.35)
+                gt_chk = self._gt_pose_and_speed()
+                if gt_chk is not None:
+                    gx0, gy0, gyaw0, gv0, gw0 = gt_chk
+                    if (math.hypot(gx0 - x, gy0 - y) < 0.15
+                            and abs(_angle_diff(gyaw0, yaw)) < 0.06
+                            and gv0 < 0.03 and gw0 < 0.08):
+                        break
+                if tp_try == 2:
+                    print(f'[WARN] reset_robot GT settle incomplete for ({x:.2f},{y:.2f},{yaw:.2f}): {gt_chk}', flush=True)
+
+        # Reset EKF via reliable SetPose service (fallback to topic) and verify convergence
+        ekf_ok = False
+        for ekf_try in range(4):
             msg = PoseWithCovarianceStamped()
             msg.header.stamp = self._sim_stamp()
             msg.header.frame_id = 'odom'
@@ -534,15 +797,51 @@ class EvalHarnessNode(Node):
             msg.pose.pose.orientation.w = float(qw)
             for idx in (0, 7, 14, 21, 28, 35):
                 msg.pose.covariance[idx] = 1e-4
-            self.ekf_pose_pub.publish(msg)
+            if self.ekf_set_pose_cli.wait_for_service(timeout_sec=2.0):
+                sreq = SetPose.Request()
+                sreq.pose = msg
+                sfut = self.ekf_set_pose_cli.call_async(sreq)
+                self.wait_future(sfut, timeout_wall=5.0)
+                if not sfut.done() or sfut.result() is None:
+                    self.ekf_set_pose_cli = self._refresh_client(self.ekf_set_pose_cli)
+            else:
+                self.ekf_set_pose_cli = self._refresh_client(self.ekf_set_pose_cli)
+                self.ekf_pose_pub.publish(msg)
             self.cmd_pub.publish(zero)
-            self.spin_sim(0.15)
+            self.spin_sim(0.30)
+            ep_chk = self._ekf_pose()
+            if ekf_matches_pose(ep_chk, x, y, yaw, max_pos_err_m=0.10, max_yaw_err_rad=0.05):
+                ekf_ok = True
+                break
+        if not ekf_ok:
+            raise StartupError(
+                f'EKF pose did not match start pose ({x:.2f},{y:.2f},{yaw:.2f}): {self._ekf_pose()}'
+            )
+
         self.call_trigger(self.mem_reset_cli)
         self.call_trigger(self.flt_reset_cli)
+        if self.mem_param_cli.service_is_ready():
+            self.set_params(self.mem_param_cli, {'enable_unseen_slowdown': bool(restore_slowdown)})
         for cli in (self.g_clear_cli, self.l_clear_cli):
             if cli.service_is_ready():
                 self.wait_future(cli.call_async(ClearEntireCostmap.Request()), timeout_wall=5.0)
-        self.spin_sim(1.5)
+        self.spin_sim(1.8)
+        # Ensure rolling local_costmap actually re-centered on the reset start pose before sending goal
+        t_cm = time.monotonic()
+        while (time.monotonic() - t_cm) < 4.0:
+            with self._lock:
+                cm = self._last_local_cm
+            if cm is not None and cm.info.width > 0 and cm.info.height > 0:
+                cx = float(cm.info.origin.position.x) + 0.5 * float(cm.info.width) * float(cm.info.resolution)
+                cy = float(cm.info.origin.position.y) + 0.5 * float(cm.info.height) * float(cm.info.resolution)
+                if math.hypot(cx - x, cy - y) < 1.0:
+                    break
+            self.spin_sim(0.15)
+        gt_f = self._gt_pose_and_speed()
+        ep_f = self._ekf_pose()
+        gt_err = math.hypot(gt_f[0] - x, gt_f[1] - y) if gt_f is not None else float('nan')
+        ekf_err = math.hypot(ep_f[0] - x, ep_f[1] - y) if ep_f is not None else float('nan')
+        return gt_err, ekf_err
 
     def calibrate_drift(self) -> Tuple[float, float]:
         """Drive open-loop forward segments and fit sigma(d)^2 = sigma_0^2 + c1*d."""
@@ -628,9 +927,10 @@ class EvalHarnessNode(Node):
 
         self.remove_entity('eval_obs')
         if obs is not None:
+            self.spin_sim(0.15)
             self.spawn_box('eval_obs', *obs)
 
-        self.reset_robot(sx, sy, syaw)
+        reset_gt_err, reset_ekf_err = self.reset_robot(sx, sy, syaw, restore_slowdown=slowdown)
         with self._lock:
             self.infs.clear()
             self.segs.clear()
@@ -643,6 +943,7 @@ class EvalHarnessNode(Node):
             self._ep_last_gt_s = -1e9
             self._ep_fault_modes.clear()
             self._ep_mem_diag = ''
+            self._ep_max_ekf_err_m = 0.0
             self._last_cmd_raw = None
             self._last_cmd_out = None
             self._last_speed_limit = 100.0
@@ -650,7 +951,9 @@ class EvalHarnessNode(Node):
             self._last_local_cm = None
             self._ep_active = True
 
-        assert self.nav_client.wait_for_server(timeout_sec=10.0)
+        self.wait_for_nav2_active(timeout_sec=20.0)
+        if not self.nav_client.wait_for_server(timeout_sec=10.0):
+            raise StartupError('NavigateToPose action server not ready')
         goal = NavigateToPose.Goal()
         goal.pose = PoseStamped()
         goal.pose.header.frame_id = 'map'
@@ -673,7 +976,8 @@ class EvalHarnessNode(Node):
             if gh is not None and gh.accepted:
                 break
             time.sleep(1.0)
-        assert gh is not None and gh.accepted, 'NavigateToPose goal rejected'
+        if gh is None or not gh.accepted:
+            raise StartupError('NavigateToPose goal rejected')
         rf = gh.get_result_async()
 
         last_seg_t: Optional[float] = None
@@ -723,12 +1027,31 @@ class EvalHarnessNode(Node):
             path_dist = self._ep_path_dist
             faults_seen = '+'.join(sorted(self._ep_fault_modes)) if self._ep_fault_modes else 'none'
             mem_diag = self._ep_mem_diag or 'pre_kmax_max=0|evictions=0|dfut_diff_max=0|dfut_diff_events=0'
+            max_ekf_err_m = self._ep_max_ekf_err_m
+            gt_end_msg = self.gt_odom
+            ekf_end_msg = self.ekf_odom
+
+        gt_goal_dist_m: Optional[float] = None
+        if gt_end_msg is not None:
+            gp_end = gt_end_msg.pose.pose.position
+            gt_goal_dist_m = math.hypot(gp_end.x - gx, gp_end.y - gy)
+        ekf_goal_dist_m: Optional[float] = None
+        if ekf_end_msg is not None:
+            ep_end = ekf_end_msg.pose.pose.position
+            ekf_goal_dist_m = math.hypot(ep_end.x - gx, ep_end.y - gy)
 
         completed = 0
+        false_success = False
         if rf.done():
             st = rf.result().status
-            completed = 1 if st == GoalStatus.STATUS_SUCCEEDED else 0
-            if completed == 0:
+            completed, false_success = evaluate_completion(st, gt_goal_dist_m, max_goal_dist_m=1.0)
+            if false_success:
+                gd_s = f'{gt_goal_dist_m:.2f}' if gt_goal_dist_m is not None else 'none'
+                ed_s = f'{ekf_goal_dist_m:.2f}' if ekf_goal_dist_m is not None else 'none'
+                msg_fs = f'[DEBUG FALSE_SUCCESS {policy}_{scenario}] status={st} gt_goal_d={gd_s} ekf_goal_d={ed_s} path_d={path_dist:.2f}'
+                ep_diag_lines.append(msg_fs)
+                print(msg_fs, flush=True)
+            elif completed == 0:
                 with self._lock:
                     gp = self.gt_odom.pose.pose.position if self.gt_odom else None
                     seg_dump = [(round(0.5*(s.start.x+s.end.x),2), round(0.5*(s.start.y+s.end.y),2)) for s in (self.segs[-1].segments if self.segs else [])]
@@ -739,6 +1062,9 @@ class EvalHarnessNode(Node):
         else:
             cf = gh.cancel_goal_async()
             self.wait_future(cf, timeout_wall=5.0)
+            # Wait for bt_navigator to actually finish halting FollowPath before resetting next episode
+            self.wait_future(rf, timeout_wall=5.0)
+            self.spin_sim(0.5)
 
         wall_end = time.monotonic()
         sim_end = self.sim_now()
@@ -768,12 +1094,26 @@ class EvalHarnessNode(Node):
         total_ticks = max(1, int(round(wall_dt * 10.0)))
         missed_pct = 100.0 * missed_warn / total_ticks
         ep_log_path = ''
+        full_sim_path = ''
+        tag = f'{policy}_{scenario}_s{seed}_{ablation}{"" if enable_faults else "_off"}'
         if ep_log_dir:
-            tag = f'{policy}_{scenario}_s{seed}_{ablation}{"" if enable_faults else "_off"}'
             ep_log_path = save_episode_log(ep_log_dir, tag, chunk, ep_diag_lines)
+            if os.path.exists(log_path):
+                try:
+                    full_dir = os.path.join(ep_log_dir, 'full_sim')
+                    os.makedirs(full_dir, exist_ok=True)
+                    full_sim_path = os.path.join(full_dir, f'{tag}_a1.log')
+                    att = 1
+                    while os.path.exists(full_sim_path):
+                        att += 1
+                        full_sim_path = os.path.join(full_dir, f'{tag}_a{att}.log')
+                    with open(log_path, 'rb') as sf, open(full_sim_path, 'wb') as df:
+                        df.write(sf.read())
+                except Exception:
+                    full_sim_path = ''
+        trace_path = ''
         if trace_dir and trace_lines:
             os.makedirs(trace_dir, exist_ok=True)
-            tag = f'{policy}_{scenario}_s{seed}_{ablation}{"" if enable_faults else "_off"}'
             tpath = os.path.join(trace_dir, f'{tag}_a1.jsonl')
             attempt = 1
             while os.path.exists(tpath):
@@ -784,6 +1124,7 @@ class EvalHarnessNode(Node):
                 trace_lines.append(json.dumps({'event': 'blind_stop'}))
             with open(tpath, 'w', encoding='utf-8') as tf:
                 tf.write('\n'.join(trace_lines) + '\n')
+            trace_path = tpath
 
         return {
             'policy': policy,
@@ -805,7 +1146,16 @@ class EvalHarnessNode(Node):
                 f'{"" if enable_faults else ";faults=off"}'
                 f';faults_seen={faults_seen}'
                 f';mem_diag={mem_diag}'
+                f';gt_goal_d={f"{gt_goal_dist_m:.3f}" if gt_goal_dist_m is not None else "na"}'
+                f';ekf_goal_d={f"{ekf_goal_dist_m:.3f}" if ekf_goal_dist_m is not None else "na"}'
+                f';ekf_err_max={max_ekf_err_m:.3f}'
+                f';sim_dt={sim_dt:.2f}'
+                f';reset_err={reset_gt_err:.3f}/{reset_ekf_err:.3f}'
+                f'{";false_success=1" if false_success else ""}'
+                f'{";infra_glitch=1" if is_nav2_startup_glitch(sim_dt, chunk, false_success) else ""}'
                 f'{f";ep_log={os.path.basename(ep_log_path)}" if ep_log_path else ""}'
+                f'{f";full_sim={os.path.basename(full_sim_path)}" if full_sim_path else ""}'
+                f'{f";trace={os.path.basename(trace_path)}" if trace_path else ""}'
             ),
         }
 
@@ -819,19 +1169,19 @@ _SIM_PROC_RE = re.compile(
 )
 
 
-def _kill_sim_procs():
-    """Kill leftover Gazebo/Nav2/RViz/lane processes without ever killing self or ancestor shells."""
+def _sim_pids() -> List[int]:
+    """Return PIDs matching _SIM_PROC_RE excluding self and ancestor shells."""
     ancestors = set()
     cur = os.getpid()
     while cur > 1 and cur not in ancestors:
         ancestors.add(cur)
         try:
             with open(f'/proc/{cur}/stat', 'r') as f:
-                # Field 4 (after ')') is ppid; split at last ')' safely
                 rest = f.read().rsplit(')', 1)[1].split()
                 cur = int(rest[1])
         except Exception:
             break
+    matched: List[int] = []
     for entry in os.listdir('/proc'):
         if not entry.isdigit():
             continue
@@ -842,9 +1192,48 @@ def _kill_sim_procs():
             with open(f'/proc/{pid}/cmdline', 'rb') as f:
                 cmd = f.read().replace(b'\x00', b' ').decode('utf-8', errors='ignore')
             if cmd and _SIM_PROC_RE.search(cmd):
-                os.kill(pid, signal.SIGKILL)
+                matched.append(pid)
         except Exception:
             pass
+    return matched
+
+
+def _kill_sim_procs():
+    """Gracefully SIGTERM leftover sim processes so FastDDS cleans /dev/shm, then SIGKILL survivors."""
+    pids = _sim_pids()
+    if not pids:
+        return
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+    deadline = time.monotonic() + 2.5
+    while time.monotonic() < deadline:
+        pids = _sim_pids()
+        if not pids:
+            return
+        time.sleep(0.15)
+    for pid in _sim_pids():
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+
+
+def _cleanup_orphan_fastrtps_shm():
+    """Remove orphaned FastDDS SHM/semaphore files when no sim/ROS processes are active."""
+    if _sim_pids():
+        return
+    shm_dir = '/dev/shm'
+    if not os.path.isdir(shm_dir):
+        return
+    for name in os.listdir(shm_dir):
+        if name.startswith('fastrtps_') or name.startswith('sem.fastrtps_'):
+            try:
+                os.unlink(os.path.join(shm_dir, name))
+            except Exception:
+                pass
 
 
 def parse_seeds(spec: str) -> List[int]:
@@ -876,8 +1265,13 @@ def main(args=None):
                         help='Iterate outer loop by seed with deterministic shuffled policy order')
     parser.add_argument('--ep-log-dir', default=None,
                         help='Directory for per-episode controller/sim logs (default: <out_dir>/logs)')
+    parser.add_argument('--sim-log', default=None,
+                        help='Path for active simulator stdout/stderr log (default: /tmp/eval_harness_sim.log)')
     parser.add_argument('--trace-dir', default=None,
                         help='Optional directory for read-only per-tick JSONL diagnostic traces')
+    parser.add_argument('--fresh-sim', action='store_true',
+                        help='Run each episode in a fresh OS process + fresh Gazebo/Nav2/EKF/perception stack for strict i.i.d. isolation')
+    parser.add_argument('--_worker', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--calibrate-drift', action='store_true')
     parsed, _ = parser.parse_known_args()
 
@@ -902,7 +1296,8 @@ def main(args=None):
     except Exception:
         pass
 
-    log_path = '/tmp/eval_harness_watch_sim.log' if parsed.watch else '/tmp/eval_harness_sim.log'
+    log_path = parsed.sim_log or ('/tmp/eval_harness_watch_sim.log' if parsed.watch else '/tmp/eval_harness_sim.log')
+    os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     ep_log_dir = parsed.ep_log_dir or os.path.join(os.path.dirname(os.path.abspath(out_path)), 'logs')
     os.makedirs(ep_log_dir, exist_ok=True)
@@ -946,6 +1341,69 @@ def main(args=None):
             active_proc['log_f'] = None
         _kill_sim_procs()
 
+    # Orchestrator mode: when --fresh-sim is set, spawn a brand-new OS process per episode
+    # so rclpy/FastDDS DomainParticipant state is 100% fresh and zero stale endpoints persist.
+    if parsed.fresh_sim and not parsed._worker and not parsed.calibrate_drift:
+        done_keys = load_resume_keys(out_path) if parsed.resume else set()
+        policies = [p.strip() for p in parsed.policies.split(',') if p.strip()]
+        scenarios = ['RANDOM'] if parsed.random_suite else [s.strip().upper() for s in parsed.scenarios.split(',') if s.strip()]
+        seeds = parse_seeds(parsed.seeds)
+        enable_faults = not parsed.faults_off
+
+        schedule: List[Tuple[str, str, int]] = []
+        if parsed.balanced:
+            for seed in seeds:
+                for policy in balanced_policy_order(policies, seed):
+                    for scen in scenarios:
+                        schedule.append((policy, scen, seed))
+        else:
+            for policy in policies:
+                for scen in scenarios:
+                    for seed in seeds:
+                        schedule.append((policy, scen, seed))
+
+        for policy, scen, seed in schedule:
+            rand_sc = generate_scenario(seed, allow_final=parsed.allow_final) if parsed.random_suite else None
+            scen_label = f'R{seed}' if rand_sc is not None else scen
+            note_key = (
+                f'{"watch=1;" if parsed.watch else ""}'
+                f'ablation={parsed.ablation}'
+                f'{"" if enable_faults else ";faults=off"}'
+            )
+            if (policy, scen_label, seed, note_key) in done_keys:
+                continue
+            _kill_sim_procs()
+            _cleanup_orphan_fastrtps_shm()
+            cmd = [
+                sys.executable, sys.argv[0],
+                '--_worker', '--fresh-sim',
+                '--policies', policy,
+                '--seeds', str(seed),
+                '--ablation', parsed.ablation,
+                '--out', out_path,
+                '--ep-log-dir', ep_log_dir,
+            ]
+            if parsed.random_suite:
+                cmd.append('--random-suite')
+                if parsed.allow_final:
+                    cmd.append('--allow-final')
+            else:
+                cmd.extend(['--scenarios', scen])
+            if parsed.watch:
+                cmd.append('--watch')
+            if parsed.faults_off:
+                cmd.append('--faults-off')
+            if parsed.trace_dir:
+                cmd.extend(['--trace-dir', parsed.trace_dir])
+            if parsed.sim_log:
+                cmd.extend(['--sim-log', parsed.sim_log])
+            rc = subprocess.call(cmd)
+            _kill_sim_procs()
+            _cleanup_orphan_fastrtps_shm()
+            if rc != 0:
+                raise SystemExit(rc)
+        return
+
     rclpy.init()
     node = EvalHarnessNode()
     spin_thread = threading.Thread(target=rclpy.spin, args=(node,), daemon=True)
@@ -957,10 +1415,21 @@ def main(args=None):
     def _start_sim_once(attempt: int):
         _stop_sim()
         # Allow DDS/gz_ros2_control endpoints to clear between restarts (proven response-timeout race)
-        time.sleep(1.5)
+        time.sleep(2.5)
+        node._recreate_clients()
         with node._lock:
             node.segs.clear()
             node.infs.clear()
+            node._wheel_odom_count = 0
+            node.gt_odom = None
+            node.ekf_odom = None
+            node._last_local_cm = None
+            node._last_plan = None
+            node._last_cmd_raw = None
+            node._last_cmd_out = None
+            node._last_speed_limit = 100.0
+            node._sim_sec = 0.0
+            node._clock_count = 0
         lf = open(log_path, 'w')
         p = subprocess.Popen(
             launch_cmd,
@@ -972,21 +1441,54 @@ def main(args=None):
         wait_limit = 60.0 if parsed.watch else 45.0
         while time.monotonic() - t0 < wait_limit:
             time.sleep(0.2)
-            if node.segs and node.nav_client.server_is_ready() and node.mem_param_cli.service_is_ready():
+            # Fail fast if gz_ros2_control plugin failed to load (never run episodes with dead wheels)
+            if os.path.exists(log_path):
+                try:
+                    with open(log_path, 'r', encoding='utf-8', errors='ignore') as chk_f:
+                        head = chk_f.read(65536)
+                    if ('Failed to load system plugin [libgz_ros2_control-system.so]' in head
+                            or 'No plugins detected in library' in head):
+                        raise RuntimeError('libgz_ros2_control-system.so failed to load in Gazebo (source ~/gz_control_ws/install/setup.bash)')
+                except RuntimeError:
+                    raise
+                except Exception:
+                    pass
+            with node._lock:
+                wheel_ok = node._wheel_odom_count > 0
+                segs_ok = bool(node.segs)
+            if (segs_ok and wheel_ok
+                    and node.nav_client.server_is_ready()
+                    and node.mem_param_cli.service_is_ready()
+                    and node.cmd_param_cli.service_is_ready()
+                    and node.flt_param_cli.service_is_ready()
+                    and node.mem_reset_cli.service_is_ready()
+                    and node.flt_reset_cli.service_is_ready()
+                    and node.ekf_set_pose_cli.service_is_ready()):
+                node.wait_for_nav2_active(timeout_sec=max(5.0, wait_limit - (time.monotonic() - t0)))
                 node.spin_sim(6.0)
                 return p
-        raise RuntimeError(
-            f'Sim stack failed to start (segs={bool(node.segs)}, '
+        with node._lock:
+            wheel_ok = node._wheel_odom_count > 0
+            segs_ok = bool(node.segs)
+        raise StartupError(
+            f'Sim stack failed to start (segs={segs_ok}, '
+            f'odom={wheel_ok}, '
             f'nav={node.nav_client.server_is_ready()}, '
-            f'mem={node.mem_param_cli.service_is_ready()})'
+            f'mem={node.mem_param_cli.service_is_ready()}, '
+            f'cmd={node.cmd_param_cli.service_is_ready()}, '
+            f'flt={node.flt_param_cli.service_is_ready()}, '
+            f'flt_rst={node.flt_reset_cli.service_is_ready()}, '
+            f'ekf_srv={node.ekf_set_pose_cli.service_is_ready()})'
         )
 
     try:
-        try:
-            start_sim_with_retries(_start_sim_once, _stop_sim, max_retries=2, log_fn=_log_startup)
-        except RuntimeError as exc:
-            _log_startup(f'[STARTUP ABORT] {exc}')
-            raise SystemExit(1)
+        need_initial_start = (parsed.calibrate_drift or not parsed.fresh_sim)
+        if need_initial_start:
+            try:
+                start_sim_with_retries(_start_sim_once, _stop_sim, max_retries=2, log_fn=_log_startup)
+            except RuntimeError as exc:
+                _log_startup(f'[STARTUP ABORT] {exc}')
+                raise SystemExit(1)
 
         if parsed.calibrate_drift:
             node.calibrate_drift()
@@ -1029,8 +1531,12 @@ def main(args=None):
                 )
                 if (policy, scen_label, seed, note_key) in done_keys:
                     continue
-                try:
-                    res = node.run_episode(
+                def _start_for_run(attempt: int):
+                    if parsed.fresh_sim or attempt > 1:
+                        _start_sim_once(attempt)
+
+                def _run_once():
+                    return node.run_episode(
                         tg, policy, scen_label, seed, parsed.ablation,
                         log_path=log_path,
                         enable_faults=enable_faults,
@@ -1038,6 +1544,38 @@ def main(args=None):
                         ep_log_dir=ep_log_dir,
                         trace_dir=parsed.trace_dir,
                     )
+
+                def _stop_and_archive():
+                    if os.path.exists(log_path) and os.path.getsize(log_path) > 0:
+                        try:
+                            full_dir = os.path.join(ep_log_dir, 'full_sim')
+                            os.makedirs(full_dir, exist_ok=True)
+                            ts = datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+                            ftag = f'failed_{policy}_{scen_label}_s{seed}_{parsed.ablation}_{ts}.log'
+                            with open(log_path, 'rb') as sf, open(os.path.join(full_dir, ftag), 'wb') as df:
+                                df.write(sf.read())
+                        except Exception:
+                            pass
+                    _stop_sim()
+
+                try:
+                    res, startup_err = run_episode_with_startup_retries(
+                        _start_for_run, _run_once, _stop_and_archive,
+                        max_restarts=2, log_fn=_log_startup,
+                    )
+                    if res is None:
+                        safe_err = (startup_err or 'startup_failed').replace(';', ',').replace('\n', ' ')
+                        res = {
+                            'policy': policy, 'scenario': scen_label, 'seed': seed,
+                            'crossings': -1, 'max_crossing_m': -1.0, 'completed': 0,
+                            'avg_speed_mps': 0.0, 'false_lane_time_s': -1.0, 'mppi_failures': -1,
+                            'critic_ms_median': 0.0, 'critic_ms_p95': 0.0,
+                            'missed_deadlines_pct': 0.0, 'real_time_factor': 0.0,
+                            'notes': f'{note_key};invalid=1;startup_error={safe_err}'
+                                     f'{";fresh_sim=1" if parsed.fresh_sim else ""}',
+                        }
+                    elif parsed.fresh_sim:
+                        res['notes'] = res['notes'] + ';fresh_sim=1'
                 except Exception as exc:
                     print(f'[CRASH {policy}_{scen_label}_s{seed}] {exc}', flush=True)
                     res = {
