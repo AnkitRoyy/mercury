@@ -1,6 +1,7 @@
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
-from launch.substitutions import LaunchConfiguration
+from launch.conditions import IfCondition, UnlessCondition
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterFile
 from nav2_common.launch import RewrittenYaml
@@ -12,10 +13,19 @@ def generate_launch_description():
 
     pkg_planning = get_package_share_directory('planning')
     use_sim_time = LaunchConfiguration('use_sim_time')
+    nav2_params_file = LaunchConfiguration('nav2_params_file')
+    local_costmap_file = LaunchConfiguration('local_costmap_file')
+    enable_cmd_safety = LaunchConfiguration('enable_cmd_safety')
 
-    params = os.path.join(pkg_planning, 'config', 'nav2_params.yaml')
+    params = PathJoinSubstitution([
+        os.path.join(pkg_planning, 'config'),
+        nav2_params_file,
+    ])
     global_costmap = os.path.join(pkg_planning, 'config', 'global_costmap.yaml')
-    local_costmap = os.path.join(pkg_planning, 'config', 'local_costmap.yaml')
+    local_costmap = PathJoinSubstitution([
+        os.path.join(pkg_planning, 'config'),
+        local_costmap_file,
+    ])
     nav_to_pose_bt_xml = os.path.join(
         pkg_planning, 'config', 'navigate_to_pose_no_recovery.xml'
     )
@@ -56,10 +66,21 @@ def generate_launch_description():
     )
 
     controller = Node(
+        condition=UnlessCondition(enable_cmd_safety),
         package='nav2_controller',
         executable='controller_server',
         name='controller_server',
         parameters=[configured_params, configured_local_costmap],
+        output='screen'
+    )
+
+    controller_cmd_safe = Node(
+        condition=IfCondition(enable_cmd_safety),
+        package='nav2_controller',
+        executable='controller_server',
+        name='controller_server',
+        parameters=[configured_params, configured_local_costmap],
+        remappings=[('/cmd_vel', '/cmd_vel_raw')],
         output='screen'
     )
 
@@ -110,8 +131,24 @@ def generate_launch_description():
             default_value='true',
             description='Use simulation (Gazebo) clock if true'
         ),
+        DeclareLaunchArgument(
+            'nav2_params_file',
+            default_value='nav2_params.yaml',
+            description='Nav2 parameters filename inside planning/config'
+        ),
+        DeclareLaunchArgument(
+            'local_costmap_file',
+            default_value='local_costmap.yaml',
+            description='Local costmap parameters filename inside planning/config'
+        ),
+        DeclareLaunchArgument(
+            'enable_cmd_safety',
+            default_value='false',
+            description='Remap controller_server /cmd_vel -> /cmd_vel_raw for cmd_safety_node'
+        ),
         planner,
         controller,
+        controller_cmd_safe,
         bt_navigator,
         behavior,
         lifecycle_manager

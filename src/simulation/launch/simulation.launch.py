@@ -1,10 +1,11 @@
 from launch import LaunchDescription
 from launch_ros.actions import Node
-from launch.actions import ExecuteProcess, TimerAction
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, TimerAction, SetEnvironmentVariable
+from launch.conditions import IfCondition, UnlessCondition
+from launch.substitutions import LaunchConfiguration
 from ament_index_python.packages import get_package_share_directory
 import os
 import xacro
-from launch.actions import ExecuteProcess, TimerAction, SetEnvironmentVariable
 
 def generate_launch_description():
 
@@ -36,7 +37,29 @@ def generate_launch_description():
     tmp.flush()
     world_file = tmp.name
 
+    headless = LaunchConfiguration('headless')
+    enable_turret_camera = LaunchConfiguration('enable_turret_camera')
+    enable_fault_injector = LaunchConfiguration('enable_fault_injector')
+
     return LaunchDescription([
+
+        DeclareLaunchArgument(
+            'headless',
+            default_value='false',
+            description='Run Gazebo Harmonic in headless rendering mode'
+        ),
+
+        DeclareLaunchArgument(
+            'enable_turret_camera',
+            default_value='true',
+            description='Bridge /turret_camera/image_raw when turret camera sensor is enabled'
+        ),
+
+        DeclareLaunchArgument(
+            'enable_fault_injector',
+            default_value='false',
+            description='Remap camera bridge to /camera/image_raw_sim for lane_fault_node'
+        ),
 
         SetEnvironmentVariable('GZ_IP', '127.0.0.1'),
 
@@ -47,6 +70,12 @@ def generate_launch_description():
         ),
         ExecuteProcess(
             cmd=['gz', 'sim', '-r', world_file],
+            condition=UnlessCondition(headless),
+            output='screen'
+        ),
+        ExecuteProcess(
+            cmd=['gz', 'sim', '-r', '-s', '--headless-rendering', world_file],
+            condition=IfCondition(headless),
             output='screen'
         ),
 
@@ -96,15 +125,54 @@ def generate_launch_description():
             package='ros_gz_bridge',
             executable='parameter_bridge',
             arguments=[
-                '/cmd_vel@geometry_msgs/msg/Twist@gz.msgs.Twist',
-                '/odom@nav_msgs/msg/Odometry@gz.msgs.Odometry',
-                '/imu@sensor_msgs/msg/Imu@gz.msgs.IMU',
-                '/gps@sensor_msgs/msg/NavSatFix@gz.msgs.NavSat',
-                '/scan@sensor_msgs/msg/LaserScan@gz.msgs.LaserScan',
-                '/turret_camera/image_raw@sensor_msgs/msg/Image@gz.msgs.Image',
-                '/camera/image_raw@sensor_msgs/msg/Image@gz.msgs.Image',
+                '/ground_truth/odom@nav_msgs/msg/Odometry[gz.msgs.Odometry',
+                '/imu@sensor_msgs/msg/Imu[gz.msgs.IMU',
+                '/gps@sensor_msgs/msg/NavSatFix[gz.msgs.NavSat',
+                '/scan@sensor_msgs/msg/LaserScan[gz.msgs.LaserScan',
                 '/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock',
-                '/tf@tf2_msgs/msg/TFMessage@gz.msgs.Pose_V',
+            ],
+            parameters=[{'use_sim_time': True}],
+            remappings=[('/clock', '/clock_raw')],
+            output='screen'
+        ),
+
+        Node(
+            package='lane_memory',
+            executable='clock_throttle',
+            name='clock_throttle',
+            parameters=[{'rate_hz': 50.0}],
+            output='screen'
+        ),
+
+        Node(
+            condition=UnlessCondition(enable_fault_injector),
+            package='ros_gz_bridge',
+            executable='parameter_bridge',
+            arguments=[
+                '/camera/image_raw@sensor_msgs/msg/Image[gz.msgs.Image',
+            ],
+            parameters=[{'use_sim_time': True}],
+            output='screen'
+        ),
+
+        Node(
+            condition=IfCondition(enable_fault_injector),
+            package='ros_gz_bridge',
+            executable='parameter_bridge',
+            arguments=[
+                '/camera/image_raw@sensor_msgs/msg/Image[gz.msgs.Image',
+            ],
+            parameters=[{'use_sim_time': True}],
+            remappings=[('/camera/image_raw', '/camera/image_raw_sim')],
+            output='screen'
+        ),
+
+        Node(
+            condition=IfCondition(enable_turret_camera),
+            package='ros_gz_bridge',
+            executable='parameter_bridge',
+            arguments=[
+                '/turret_camera/image_raw@sensor_msgs/msg/Image[gz.msgs.Image',
             ],
             parameters=[{'use_sim_time': True}],
             output='screen'

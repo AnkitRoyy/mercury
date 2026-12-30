@@ -16,6 +16,11 @@ import cv2
 import numpy as np
 
 
+SRC_OBSERVED = 0
+SRC_EXTRAPOLATED = 1
+SRC_COASTED = 2
+
+
 @dataclass
 class TrackerConfig:
     roi_top_frac: float = 0.35
@@ -38,6 +43,7 @@ class TrackerConfig:
     ema_alpha: float = 0.35
     max_jump_px: float = 65.0
     max_coast_frames: int = 6
+    coasting_enabled: bool = True
 
 
 def resolve_model_path(explicit_path: str = None) -> str:
@@ -483,6 +489,7 @@ class NeuralLaneTracker:
         mean_bright = float(np.mean(frame))
 
         t0 = time.time()
+        mark_prob = None
         if pred_classes is not None:
             pred_orig = pred_classes
             if pred_orig.shape[:2] != (fh, fw):
@@ -492,6 +499,7 @@ class NeuralLaneTracker:
         elif self.compiled is not None:
             inp = cv2.resize(enhanced, (896, 512)).astype(np.float32)
             res = self.compiled([inp[np.newaxis, ...]])[self.out_layer][0]
+            mark_prob = cv2.resize(res[:, :, 3].astype(np.float32), (fw, fh), interpolation=cv2.INTER_LINEAR)
             pred = np.argmax(res, axis=-1).astype(np.uint8)
             if self.cfg.mark_conf_margin > 0.0:
                 low_conf_mark = (pred == 3) & ((res[:, :, 3] - res[:, :, 0]) < self.cfg.mark_conf_margin)
@@ -528,6 +536,8 @@ class NeuralLaneTracker:
         right_profile = np.zeros(roi_h, dtype=np.float32)
         mid_profile = np.zeros(roi_h, dtype=np.float32)
         valid_rows = np.zeros(roi_h, dtype=bool)
+        left_source = np.full(roi_h, SRC_EXTRAPOLATED, dtype=np.uint8)
+        right_source = np.full(roi_h, SRC_EXTRAPOLATED, dtype=np.uint8)
 
         l_tr, r_tr = None, None
         if has_basic_vis and np.any(ego_road_roi):
@@ -562,6 +572,8 @@ class NeuralLaneTracker:
                         right_profile[y_rel] = rx_v
                         mid_profile[y_rel] = 0.5 * (lx_v + rx_v)
                         valid_rows[y_rel] = True
+                        left_source[y_rel] = SRC_OBSERVED
+                        right_source[y_rel] = SRC_OBSERVED
 
                 # Continue downward below y_end only when markings reach/exit the side edges or one side continues.
                 l_exited_left = l_tr['x_bot'] <= 32.0
@@ -569,19 +581,25 @@ class NeuralLaneTracker:
                 for y_rel in range(y_end + 1, roi_h):
                     if y_rel <= l_tr['y_bot']:
                         lx_v = float(np.interp(y_rel, l_tr['ys'], l_xs_s))
+                        l_src = SRC_OBSERVED
                     elif l_exited_left:
                         lx_v = 0.0
+                        l_src = SRC_EXTRAPOLATED
                     elif y_rel <= r_tr['y_bot'] and w_bot_ref >= 24.0:
                         lx_v = float(np.interp(y_rel, r_tr['ys'], r_xs_s)) - w_bot_ref
+                        l_src = SRC_EXTRAPOLATED
                     else:
                         break
 
                     if y_rel <= r_tr['y_bot']:
                         rx_v = float(np.interp(y_rel, r_tr['ys'], r_xs_s))
+                        r_src = SRC_OBSERVED
                     elif r_exited_right:
                         rx_v = float(fw - 1)
+                        r_src = SRC_EXTRAPOLATED
                     elif y_rel <= l_tr['y_bot'] and w_bot_ref >= 24.0:
                         rx_v = float(np.interp(y_rel, l_tr['ys'], l_xs_s)) + w_bot_ref
+                        r_src = SRC_EXTRAPOLATED
                     else:
                         break
 
@@ -592,6 +610,8 @@ class NeuralLaneTracker:
                         right_profile[y_rel] = rx_v
                         mid_profile[y_rel] = 0.5 * (lx_v + rx_v)
                         valid_rows[y_rel] = True
+                        left_source[y_rel] = l_src
+                        right_source[y_rel] = r_src
 
             if np.any(valid_rows):
                 v_idx = np.where(valid_rows)[0]
@@ -617,7 +637,8 @@ class NeuralLaneTracker:
                     lane_corridor_mask.copy(),
                 )
         elif (
-            self.is_video
+            self.cfg.coasting_enabled
+            and self.is_video
             and self._prev_valid_state is not None
             and self.coast_count < min(3, self.cfg.max_coast_frames)
             and self._prev_valid_state[0].shape[0] == roi_h
@@ -626,6 +647,8 @@ class NeuralLaneTracker:
             left_profile, right_profile, mid_profile, valid_rows, lane_corridor_mask = [
                 arr.copy() for arr in self._prev_valid_state
             ]
+            left_source.fill(SRC_COASTED)
+            right_source.fill(SRC_COASTED)
             self.coast_count += 1
         else:
             self.prev_l_mid = None
@@ -701,6 +724,9 @@ class NeuralLaneTracker:
             'right_profile': right_profile,
             'mid_profile': mid_profile,
             'valid_rows': valid_rows,
+            'left_source': left_source,
+            'right_source': right_source,
+            'mark_prob': mark_prob,
             'eval_ys': eval_ys,
             'xl': xl,
             'xr': xr,

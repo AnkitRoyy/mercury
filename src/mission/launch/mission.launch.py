@@ -1,5 +1,6 @@
 from launch import LaunchDescription
 from launch.actions import (
+    DeclareLaunchArgument,
     IncludeLaunchDescription,
     RegisterEventHandler,
 )
@@ -10,17 +11,22 @@ from launch.launch_description_sources import (
 
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
-from launch.substitutions import PathJoinSubstitution
-
-from ament_index_python.packages import get_package_share_directory
-import os
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 
 
-GENERATED_YAML = os.path.join(
-    get_package_share_directory("mission"), "config", "mission_params.yaml"
-)
-    
 def generate_launch_description():
+
+    declare_params_file_arg = DeclareLaunchArgument(
+        "params_file",
+        default_value="mission_params.yaml",
+        description="Mission parameters filename inside mission/config"
+    )
+
+    params_file = PathJoinSubstitution([
+        FindPackageShare("mission"),
+        "config",
+        LaunchConfiguration("params_file"),
+    ])
 
     mission_setup = Node(
         package="mission",
@@ -29,7 +35,7 @@ def generate_launch_description():
         output="screen",
         parameters=[{
             "generated_yaml_path":
-                GENERATED_YAML
+                params_file
         }]
     )
 
@@ -43,7 +49,7 @@ def generate_launch_description():
         ),
         launch_arguments={
             "params_file":
-                GENERATED_YAML
+                params_file
         }.items()
     )
 
@@ -64,7 +70,7 @@ def generate_launch_description():
         output="screen",
         parameters=[{
             "generated_yaml_path":
-                GENERATED_YAML
+                params_file
         }]
     )
 
@@ -80,6 +86,7 @@ def generate_launch_description():
     )
 
     return LaunchDescription([
+        declare_params_file_arg,
         mission_setup,
         start_mission_stack,
     ])

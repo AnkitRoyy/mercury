@@ -1,0 +1,10 @@
+std_msgs/Header header
+uint32[] segment_ids
+float32[] influence_removed
+float32[] influence_added
+float32[] influence_future
+float32 kl_bound_vx
+float32 kl_bound_wz
+float32 effective_samples
+float32 compute_ms
+bool valid

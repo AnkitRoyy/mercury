@@ -62,16 +62,16 @@ sudo apt install -y \
   ros-humble-robot-state-publisher ros-humble-joint-state-publisher \
   ros-humble-xacro ros-humble-tf2-ros ros-humble-tf-transformations \
   ros-humble-ros2-control ros-humble-ros2-controllers \
-  ros-humble-controller-manager
+  ros-humble-controller-manager ros-humble-ros2controlcli
 
 # vision & rviz
 sudo apt install -y \
   ros-humble-cv-bridge ros-humble-vision-opencv \
   ros-humble-image-transport ros-humble-rviz2
 
-# gazebo simulation
+# gazebo simulation (Gazebo Harmonic — requires OSRF gazebo-stable apt repo; do not install ros-humble-ros-gz)
 sudo apt install -y \
-  ros-humble-ros-gz ros-humble-ros-gz-sim ros-humble-ros-gz-bridge
+  gz-harmonic ros-humble-ros-gzharmonic
 
 # real hardware drivers
 sudo apt install -y \
@@ -79,10 +79,21 @@ sudo apt install -y \
   ros-humble-realsense2-camera ros-humble-rplidar-ros
 ```
 
-### 3. Clone & build workspace
+### 3. Build `gz_ros2_control` (Gazebo Harmonic) & workspace
+
+> `ros-humble-ros-gz*` and `ros-humble-gz-ros2-control` apt packages target Gazebo Fortress. Build `gz_ros2_control` from source against Harmonic in a separate underlay workspace (`~/gz_control_ws`), and skip those Fortress rosdep keys when setting up `mercury`.
 
 ```bash
-# clone humble branch
+# build gz_ros2_control (humble branch) against Gazebo Harmonic
+mkdir -p ~/gz_control_ws/src
+git clone https://github.com/ros-controls/gz_ros2_control.git -b humble ~/gz_control_ws/src/gz_ros2_control
+cd ~/gz_control_ws
+source /opt/ros/humble/setup.bash
+export GZ_VERSION=harmonic
+colcon build --packages-select gz_ros2_control --cmake-args -DBUILD_TESTING=OFF
+source ~/gz_control_ws/install/setup.bash
+
+# clone mercury humble branch
 git clone -b humble https://github.com/AnkitRoyy/mercury.git ~/mercury
 cd ~/mercury
 
@@ -92,9 +103,9 @@ source ~/mercury_venv/bin/activate
 pip install --upgrade pip
 pip install -r requirements.txt
 
-# install remaining package.xml deps and build
-source /opt/ros/humble/setup.bash
-rosdep install --from-paths src --ignore-src -r -y --skip-keys="rplidar_ros"
+# install remaining package.xml deps (skip Fortress rosdep keys + catkin rplidar_ros) and build
+rosdep install --from-paths src --ignore-src -r -y \
+  --skip-keys="rplidar_ros ros_gz ros_gz_sim ros_gz_bridge gz_ros2_control"
 colcon build --symlink-install --packages-skip rplidar_ros
 source install/setup.bash
 ```
@@ -105,15 +116,17 @@ source install/setup.bash
 # ROS 2 Humble
 source /opt/ros/humble/setup.bash
 
-# workspace
+# gz_ros2_control (Harmonic) underlay + mercury workspace
+export GZ_VERSION=harmonic
+source ~/gz_control_ws/install/setup.bash
 source ~/mercury/install/setup.bash
 
 # python venv (keep active for perception, turret_vision, hardware, comms)
 source ~/mercury_venv/bin/activate
 
-# gazebo paths
+# gazebo paths (append to preserve ~/gz_control_ws plugin hook)
 export GZ_SIM_RESOURCE_PATH="$(ros2 pkg prefix simulation 2>/dev/null)/share/simulation/models:$GZ_SIM_RESOURCE_PATH"
-export GZ_SIM_SYSTEM_PLUGIN_PATH="/opt/ros/humble/lib"
+export GZ_SIM_SYSTEM_PLUGIN_PATH="/opt/ros/humble/lib:$GZ_SIM_SYSTEM_PLUGIN_PATH"
 ```
 
 ```bash

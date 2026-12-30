@@ -22,6 +22,9 @@ setup(
         (os.path.join('share', package_name, 'models/ugvc_track'),
             glob('models/ugvc_track/model*')),
 
+        (os.path.join('share', package_name, 'models/lane_cover'),
+            glob('models/lane_cover/model*')),
+
         (os.path.join('share', package_name, 'models/ugvc_track/meshes'),
             glob('models/ugvc_track/meshes/*')),
         (os.path.join('share', package_name, 'models/images'),
@@ -42,6 +45,8 @@ setup(
         'console_scripts': [
             'gps_relay = simulation.gps_relay:main',
             'localization_diagnostics = simulation.localization_diagnostics:main',
+            'lane_fault_node = simulation.lane_fault_node:main',
+            'eval_harness = simulation.eval_harness:main',
         ],
     },
 )

@@ -1,14 +1,22 @@
 from launch import LaunchDescription
-from launch.actions import IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch_ros.substitutions import FindPackageShare
-from launch.substitutions import PathJoinSubstitution
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from ament_index_python.packages import get_package_share_directory
 import os
 
 
 def generate_launch_description():
+
+    use_slam_arg = DeclareLaunchArgument(
+        'use_slam',
+        default_value='false',
+        description='Run slam_toolbox for map->odom TF instead of static identity transform'
+    )
+    use_slam = LaunchConfiguration('use_slam')
 
     ekf = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
@@ -27,7 +35,18 @@ def generate_launch_description():
                 'launch',
                 'slam.launch.py'
             ])
-        )
+        ),
+        condition=IfCondition(use_slam)
+    )
+
+    fixed_map_to_odom = Node(
+        package='tf2_ros',
+        executable='static_transform_publisher',
+        name='fixed_map_to_odom',
+        arguments=['--frame-id', 'map', '--child-frame-id', 'odom'],
+        parameters=[{'use_sim_time': True}],
+        condition=UnlessCondition(use_slam),
+        output='screen'
     )
 
     lifecycle_manager = Node(
@@ -69,8 +88,10 @@ def generate_launch_description():
     )
 
     return LaunchDescription([
+        use_slam_arg,
         ekf,
         slam,
+        fixed_map_to_odom,
         # lifecycle_manager,
         navsat_transform,
         gps_relay,

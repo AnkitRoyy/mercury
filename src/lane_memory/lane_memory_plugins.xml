@@ -1,0 +1,12 @@
+<library path="lane_memory_critics">
+  <class
+    type="mppi::critics::LaneCrossCritic"
+    base_class_type="mppi::critics::CriticFunction">
+    <description>Probabilistic lane crossing risk critic P_cross = p * Phi((e - mu) / sigma)</description>
+  </class>
+  <class
+    type="mppi::critics::LaneInfluenceCritic"
+    base_class_type="mppi::critics::CriticFunction">
+    <description>Read-only counterfactual KL divergence lane influence critic (D_now and D_future)</description>
+  </class>
+</library>

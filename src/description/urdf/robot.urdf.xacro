@@ -2,6 +2,8 @@
 <robot name="skid_steer_bot"
        xmlns:xacro="http://www.ros.org/wiki/xacro">
 
+  <xacro:arg name="enable_turret_camera" default="true"/>
+
   <xacro:include filename="robot_base.xacro"/>
   <xacro:include filename="robot_control.xacro"/>
   <xacro:include filename="robot_sim.xacro"/>
@@ -10,6 +12,6 @@
   <xacro:base/>
   <xacro:control/>
   <xacro:sim/>
-  <xacro:sensors/>
+  <xacro:sensors enable_turret_camera="$(arg enable_turret_camera)"/>
 
 </robot>
