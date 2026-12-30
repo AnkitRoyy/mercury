@@ -17,12 +17,12 @@ void LaneCrossCritic::initialize()
   getParam(endcap_margin_m_, "endcap_margin_m", 0.25f);
   getParam(segments_topic_, "segments_topic", std::string("/lane_memory/segments"));
 
-  float fp_front = 0.305f;
-  float fp_rear = 0.340f;
-  float fp_half_w = 0.330f;
-  getParam(fp_front, "footprint_front_m", 0.305f);
-  getParam(fp_rear, "footprint_rear_m", 0.340f);
-  getParam(fp_half_w, "footprint_half_width_m", 0.330f);
+  float fp_front = 0.345f;
+  float fp_rear = 0.380f;
+  float fp_half_w = 0.370f;
+  getParam(fp_front, "footprint_front_m", 0.345f);
+  getParam(fp_rear, "footprint_rear_m", 0.380f);
+  getParam(fp_half_w, "footprint_half_width_m", 0.370f);
   footprint_.x = {fp_front, fp_front, -fp_rear, -fp_rear};
   footprint_.y = {fp_half_w, -fp_half_w, -fp_half_w, fp_half_w};
 

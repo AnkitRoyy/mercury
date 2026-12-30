@@ -110,9 +110,9 @@ class LaneCostmapNode(Node):
 
         # Footprint clearing & wall extension
         self.declare_parameter('use_oriented_footprint_clear', False)
-        self.declare_parameter('footprint_front_m',      0.305)
-        self.declare_parameter('footprint_rear_m',       0.340)
-        self.declare_parameter('footprint_half_width_m', 0.330)
+        self.declare_parameter('footprint_front_m',      0.345)
+        self.declare_parameter('footprint_rear_m',       0.380)
+        self.declare_parameter('footprint_half_width_m', 0.370)
         self.declare_parameter('wall_extend_min_m',      0.80)
 
         # Local odom lane costmap & Phase 2 lane memory observation mode
@@ -787,14 +787,16 @@ class LaneCostmapNode(Node):
             wx, wy, src, conf = pt
             dist = math.hypot(wx - anchor[0], wy - anchor[1])
             if src != cur_src or dist >= self._segment_len_m:
-                seg = LaneSegment()
-                seg.side = int(side)
-                seg.source = int(cur_src)
-                seg.start = Point(x=anchor[0], y=anchor[1], z=0.0)
-                seg.end = Point(x=prev[0], y=prev[1], z=0.0)
-                seg.confidence = float(np.mean(confs))
-                segments.append(seg)
-                anchor = pt if src != cur_src else prev
+                end_pt = pt if (prev is anchor and src == cur_src) else prev
+                if end_pt is not anchor:
+                    seg = LaneSegment()
+                    seg.side = int(side)
+                    seg.source = int(cur_src)
+                    seg.start = Point(x=anchor[0], y=anchor[1], z=0.0)
+                    seg.end = Point(x=end_pt[0], y=end_pt[1], z=0.0)
+                    seg.confidence = float(np.mean(confs))
+                    segments.append(seg)
+                anchor = pt if (src != cur_src or end_pt is pt) else prev
                 confs = [conf]
                 cur_src = src
             else:
@@ -895,14 +897,8 @@ class LaneCostmapNode(Node):
                 side_meta.append((sx, sy, SRC_EXTRAPOLATED, 0.5))
                 side_meta.append((bx, by, SRC_EXTRAPOLATED, 0.5))
 
-        obs_msg = LaneSegmentArray()
-        obs_msg.header.stamp = stamp_msg
-        obs_msg.header.frame_id = 'odom'
-        obs_msg.segments.extend(self._points_to_segments(left_meta, LaneSegment.LEFT))
-        obs_msg.segments.extend(self._points_to_segments(right_meta, LaneSegment.RIGHT))
-        self._obs_pub.publish(obs_msg)
-
-        # Build clear-visibility ground mask (12x12m @ 0.10m in odom) excluding glare & dark frames
+        # Build and publish clear-visibility mask BEFORE observations so lane_memory_node
+        # evaluates clear-view Bayesian evidence against the current frame (not stale frame k-1).
         half_m = 0.5 * self._local_size_m
         vox = math.floor((robot_pos[0] - half_m) / self._local_step_m) * self._local_step_m
         voy = math.floor((robot_pos[1] - half_m) / self._local_step_m) * self._local_step_m
@@ -960,6 +956,13 @@ class LaneCostmapNode(Node):
         vis_msg.info.origin.orientation.w = 1.0
         vis_msg.data = array.array('b', vis_grid.astype(np.int8).tobytes())
         self._vis_pub.publish(vis_msg)
+
+        obs_msg = LaneSegmentArray()
+        obs_msg.header.stamp = stamp_msg
+        obs_msg.header.frame_id = 'odom'
+        obs_msg.segments.extend(self._points_to_segments(left_meta, LaneSegment.LEFT))
+        obs_msg.segments.extend(self._points_to_segments(right_meta, LaneSegment.RIGHT))
+        self._obs_pub.publish(obs_msg)
 
 
 def main(args=None):

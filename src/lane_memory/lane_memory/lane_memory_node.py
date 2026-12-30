@@ -41,6 +41,7 @@ from geometry_msgs.msg import Point
 from lane_memory_msgs.msg import LaneInfluence, LaneSegment, LaneSegmentArray
 from nav2_msgs.msg import SpeedLimit
 from nav_msgs.msg import OccupancyGrid
+from std_msgs.msg import String
 
 from lane_memory.memory_core import (
     LaneMemoryConfig,
@@ -100,9 +101,9 @@ class LaneMemoryNode(Node):
 
         # Footprint clearing (matches wheel-inclusive padded Ashwini URDF)
         self.declare_parameter('use_oriented_footprint_clear', True)
-        self.declare_parameter('footprint_front_m', 0.305)
-        self.declare_parameter('footprint_rear_m', 0.340)
-        self.declare_parameter('footprint_half_width_m', 0.330)
+        self.declare_parameter('footprint_front_m', 0.345)
+        self.declare_parameter('footprint_rear_m', 0.380)
+        self.declare_parameter('footprint_half_width_m', 0.370)
 
         # Global costmap (/perception/road_costmap) — must stay 150x150m @ 0.10m, <= 2 Hz
         self.declare_parameter('map_width_m', 150.0)
@@ -194,6 +195,8 @@ class LaneMemoryNode(Node):
             OccupancyGrid, '/perception/road_costmap', latched_qos)
         self._speed_limit_pub = self.create_publisher(
             SpeedLimit, '/speed_limit', obs_qos)
+        self._diag_pub = self.create_publisher(
+            String, '/lane_memory/diag', obs_qos)
         self._cancel_goal_cli = self.create_client(
             CancelGoal, '/navigate_to_pose/_action/cancel_goal')
         self.create_service(Trigger, '/lane_memory/reset', self._reset_cb)
@@ -371,6 +374,14 @@ class LaneMemoryNode(Node):
 
         stamp_msg = self.get_clock().now().to_msg()
         self._publish_segments(stamp_msg)
+        diag_msg = String()
+        diag_msg.data = (
+            f'pre_kmax_max={self._core.max_pre_kmax_count}|'
+            f'evictions={self._core.eviction_events}|'
+            f'dfut_diff_max={self._core.max_dfut_vs_noinf_changed}|'
+            f'dfut_diff_events={self._core.dfut_vs_noinf_events}'
+        )
+        self._diag_pub.publish(diag_msg)
 
         grid = np.full(self._local_gw * self._local_gh, -1, dtype=np.int8)
         for seg in self._core.segments:

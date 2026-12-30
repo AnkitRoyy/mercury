@@ -83,3 +83,58 @@ TEST(SegmentRiskTest, WhatIfObstacleIncreasesFutureInfluenceOnT2)
   EXPECT_LT(d_now, 0.01);
   EXPECT_GT(d_fut, 5.0);
 }
+
+TEST(SegmentRiskTest, OptimizedComputeSegmentRisksMatchesReference)
+{
+  const size_t B = 64, T = 40, step = 2;
+  std::vector<float> tx(B * T), ty(B * T), tyaw(B * T);
+  for (size_t i = 0; i < B; ++i) {
+    const float yaw = -0.35f + 0.70f * (static_cast<float>(i) / static_cast<float>(B - 1));
+    float x = 1.5f + 0.02f * static_cast<float>(i % 7);
+    float y = -2.2f + 0.03f * static_cast<float>(i % 11);
+    for (size_t t = 0; t < T; ++t) {
+      x += 0.015f * std::cos(yaw);
+      y += 0.015f * std::sin(yaw);
+      tx[i * T + t] = x;
+      ty[i * T + t] = y;
+      tyaw[i * T + t] = yaw;
+    }
+  }
+  const std::vector<Segment2D> segs = {
+    make_segment(1, SIDE_RIGHT, 1.0f, -2.5f, 1.4f, -2.5f, 0.95f, 0.08f, 1.0f, 0.0f),
+    make_segment(2, SIDE_RIGHT, 1.6f, -2.45f, 2.1f, -2.55f, 0.80f, 0.15f, 1.0f, 0.0f),
+    make_segment(3, SIDE_LEFT,  1.2f, -1.6f, 2.0f, -1.6f, 0.65f, 0.12f, 1.0f, 0.0f),
+    make_segment(4, SIDE_RIGHT, 8.0f, -2.5f, 8.5f, -2.5f, 1.0f, 0.05f, 1.0f, 0.0f),
+  };
+  const FootprintCorners fp;
+  const float margin = 0.25f;
+
+  // Brute-force reference
+  std::vector<float> ref(segs.size() * B, 0.0f);
+  for (size_t i = 0; i < B; ++i) {
+    for (size_t t = 0; t < T; t += step) {
+      const float x = tx[i * T + t];
+      const float y = ty[i * T + t];
+      const float yaw = tyaw[i * T + t];
+      const float cy = std::cos(yaw);
+      const float sy = std::sin(yaw);
+      for (size_t s = 0; s < segs.size(); ++s) {
+        float peak = ref[s * B + i];
+        for (size_t k = 0; k < 4; ++k) {
+          const float wx = x + cy * fp.x[k] - sy * fp.y[k];
+          const float wy = y + sy * fp.x[k] + cy * fp.y[k];
+          peak = std::max(peak, point_segment_crossing_prob(wx, wy, segs[s], margin));
+        }
+        ref[s * B + i] = peak;
+      }
+    }
+  }
+
+  std::vector<float> opt;
+  compute_segment_risks(tx.data(), ty.data(), tyaw.data(), B, T, step, segs, fp, margin, opt);
+  ASSERT_EQ(opt.size(), ref.size());
+  for (size_t idx = 0; idx < ref.size(); ++idx) {
+    // Tolerance covers 1 float32 ULP in y=-2.5 (2.38e-7 m) amplified by p*phi/sigma (~1.1e-6) + AVX2 erf (<2.4e-7).
+    EXPECT_NEAR(opt[idx], ref[idx], 5e-6f);
+  }
+}

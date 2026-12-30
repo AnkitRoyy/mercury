@@ -78,12 +78,12 @@ void LaneInfluenceCritic::initialize()
   getCrossParam(trajectory_point_step_, "trajectory_point_step", 2);
   getCrossParam(endcap_margin_m_, "endcap_margin_m", 0.25f);
 
-  float fp_front = 0.305f;
-  float fp_rear = 0.340f;
-  float fp_half_w = 0.330f;
-  getCrossParam(fp_front, "footprint_front_m", 0.305f);
-  getCrossParam(fp_rear, "footprint_rear_m", 0.340f);
-  getCrossParam(fp_half_w, "footprint_half_width_m", 0.330f);
+  float fp_front = 0.345f;
+  float fp_rear = 0.380f;
+  float fp_half_w = 0.370f;
+  getCrossParam(fp_front, "footprint_front_m", 0.345f);
+  getCrossParam(fp_rear, "footprint_rear_m", 0.380f);
+  getCrossParam(fp_half_w, "footprint_half_width_m", 0.370f);
   footprint_.x = {fp_front, fp_front, -fp_rear, -fp_rear};
   footprint_.y = {fp_half_w, -fp_half_w, -fp_half_w, fp_half_w};
 

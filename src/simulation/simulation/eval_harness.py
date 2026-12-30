@@ -19,6 +19,7 @@ import csv
 import datetime
 import math
 import os
+import random
 import re
 import signal
 import statistics
@@ -42,8 +43,10 @@ from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rosgraph_msgs.msg import Clock
+from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
+from simulation.scenario_gen import RandomScenario, generate_scenario
 from simulation.track_geometry import TrackGeometry
 from simulation.watch_observer import WatchObserver
 
@@ -58,6 +61,8 @@ CSV_FIELDS = [
 SCENARIOS: Dict[str, Tuple[float, float, float, float, float, Optional[Tuple[float, float, float, float, float]]]] = {
     'T1':  (0.0,  0.0,  0.00,  6.5,  0.0, None),
     'T2':  (0.0, -1.2,  0.00,  6.2, -1.4, (3.2, -0.35, 0.8, 2.6, 0.6)),
+    'T2A': (0.0, -1.2,  0.00,  6.2, -1.4, (3.2, -0.35, 0.8, 2.6, 0.6)),
+    'T2B': (0.0, -1.2,  0.00,  6.2, -1.4, (3.2,  0.75, 0.8, 4.10, 0.6)),
     'T3':  (16.0, 0.0,  0.00, 21.5, -0.6, None),
     'T4':  (2.0,  0.0,  0.00,  8.0, -0.4, None),
     'T5':  (2.0, -0.8,  0.00,  8.0, -1.0, None),
@@ -67,6 +72,88 @@ SCENARIOS: Dict[str, Tuple[float, float, float, float, float, Optional[Tuple[flo
     'T9':  (0.0, -1.0,  0.00,  6.8, -1.2, (3.8, -0.05, 0.8, 1.8, 0.6)),
     'T10': (1.0, -0.5,  0.00,  7.5, -0.8, (4.2,  0.20, 0.8, 1.6, 0.6)),
 }
+
+
+def count_mppi_failures(log_chunk: str) -> int:
+    """Count distinct MPPI/progress failure events without double-counting paired progress+abort lines."""
+    count = 0
+    last_progress_idx = -999
+    for idx, line in enumerate(log_chunk.splitlines()):
+        if 'Failed to make progress' in line:
+            count += 1
+            last_progress_idx = idx
+        elif 'Aborting' in line and (idx - last_progress_idx) > 2:
+            count += 1
+    return count
+
+
+def has_false_segment(segments, tg: TrackGeometry, max_stripe_dist_m: float = 0.35) -> bool:
+    """True iff any remembered segment's midpoint sits > max_stripe_dist_m from all GT white stripes."""
+    for s in segments:
+        mx = 0.5 * (s.start.x + s.end.x)
+        my = 0.5 * (s.start.y + s.end.y)
+        if tg.dist_to_stripes(mx, my) > max_stripe_dist_m:
+            return True
+    return False
+
+
+def scenario_start_pose(scenario: str, seed: int) -> Tuple[float, float, float]:
+    """Return start pose; adds slight seeded continuous perturbation on T1 (same for all methods)."""
+    sx, sy, syaw, _, _, _ = SCENARIOS[scenario]
+    if scenario == 'T1':
+        rng = random.Random(30_000 + int(seed))
+        sx += rng.uniform(-0.15, 0.15)
+        sy += rng.uniform(-0.15, 0.15)
+        syaw += rng.uniform(-0.08, 0.08)
+    return sx, sy, syaw
+
+
+def balanced_policy_order(policies: List[str], seed: int) -> List[str]:
+    """Deterministic per-seed policy order so run order is balanced across methods."""
+    ordered = list(policies)
+    random.Random(40_000 + int(seed)).shuffle(ordered)
+    return ordered
+
+
+def save_episode_log(ep_log_dir: str, stem: str, sim_chunk: str, extra_lines: List[str]) -> str:
+    """Save a unique per-episode log file (never overwriting prior attempts)."""
+    os.makedirs(ep_log_dir, exist_ok=True)
+    path = os.path.join(ep_log_dir, f'{stem}_a1.log')
+    attempt = 1
+    while os.path.exists(path):
+        attempt += 1
+        path = os.path.join(ep_log_dir, f'{stem}_a{attempt}.log')
+    with open(path, 'w', encoding='utf-8') as f:
+        if extra_lines:
+            f.write('\n'.join(extra_lines) + '\n--- SIM LOG ---\n')
+        f.write(sim_chunk)
+    return path
+
+
+def load_resume_keys(out_path: str) -> set:
+    """Return completed (policy, scenario, seed, notes_key) tuples already saved in CSV."""
+    keys = set()
+    if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+        return keys
+    with open(out_path, 'r', newline='') as f:
+        for row in csv.DictReader(f):
+            # Strip trailing diagnostic suffix so fault_triggered telemetry doesn't break resume matching
+            notes = row.get('notes', '')
+            if ';faults_seen=' in notes:
+                notes = notes.split(';faults_seen=', 1)[0]
+            keys.add((row['policy'], row['scenario'], int(row['seed']), notes))
+    return keys
+
+
+def build_csv_row(policy: str, scen: str, seed: int, ablation: str,
+                  commit: str, date_str: str, res: Dict) -> Dict:
+    return {
+        'run_id': f'{policy}_{scen}_s{seed}_{ablation}',
+        'commit': commit or 'unknown',
+        'date': date_str,
+        'where': 'sim',
+        **res,
+    }
 
 
 def _quat_to_yaw(q) -> float:
@@ -94,12 +181,16 @@ class EvalHarnessNode(Node):
         self._ep_last_xy: Optional[Tuple[float, float]] = None
         self._ep_last_gt_s = -1e9
         self._ep_tg: Optional[TrackGeometry] = None
+        self._ep_fault_modes: set = set()
+        self._ep_mem_diag: str = ''
         self.watch_obs: Optional[WatchObserver] = None
 
         self.create_subscription(Odometry, '/ground_truth/odom', self._gt_cb, best)
         self.create_subscription(Odometry, '/odometry/filtered', self._ekf_cb, best)
         self.create_subscription(LaneInfluence, '/lane_memory/influence', self._inf_cb, rel)
         self.create_subscription(LaneSegmentArray, '/lane_memory/segments', self._seg_cb, rel)
+        self.create_subscription(String, '/lane_fault/status', self._flt_status_cb, rel)
+        self.create_subscription(String, '/lane_memory/diag', self._mem_diag_cb, rel)
 
         self.nav_client = ActionClient(self, NavigateToPose, 'navigate_to_pose')
         self.ekf_pose_pub = self.create_publisher(PoseWithCovarianceStamped, '/set_pose', 5)
@@ -145,6 +236,26 @@ class EvalHarnessNode(Node):
     def _seg_cb(self, m):
         with self._lock:
             self.segs.append(m)
+
+    def _flt_status_cb(self, m):
+        if not self._ep_active:
+            return
+        d = m.data or ''
+        with self._lock:
+            for part in d.split('|'):
+                if '=' not in part:
+                    continue
+                k, v = part.split('=', 1)
+                if k == 'mode' and v != 'none':
+                    self._ep_fault_modes.add(v)
+                elif k in ('fake', 'clutter', 'bias') and v == '1':
+                    self._ep_fault_modes.add(k)
+
+    def _mem_diag_cb(self, m):
+        if not self._ep_active:
+            return
+        with self._lock:
+            self._ep_mem_diag = m.data or ''
 
     def _clk_cb(self, m):
         self._sim_sec = m.clock.sec + m.clock.nanosec * 1e-9
@@ -321,8 +432,27 @@ class EvalHarnessNode(Node):
         ablation: str,
         timeout_sim_sec: float = 95.0,
         log_path: str = '/tmp/eval_harness_sim.log',
+        enable_faults: bool = True,
+        random_scenario: Optional[RandomScenario] = None,
+        ep_log_dir: Optional[str] = None,
     ) -> Dict:
-        sx, sy, syaw, gx, gy, obs = SCENARIOS[scenario]
+        if random_scenario is not None:
+            sx, sy, syaw = random_scenario.start
+            gx, gy = random_scenario.goal
+            obs = random_scenario.obs_box
+            flt_params = {
+                'scenario': 'CUSTOM',
+                'seed': int(seed),
+                'enable_faults': bool(enable_faults),
+                'custom_occlude_side': random_scenario.occlude_side,
+                'custom_occlude_start_x': float(random_scenario.occlude_start_x),
+                'custom_occlude_len_m': float(random_scenario.occlude_len_m),
+                'custom_clutter_count': int(random_scenario.clutter_count),
+            }
+        else:
+            _, _, _, gx, gy, obs = SCENARIOS[scenario]
+            sx, sy, syaw = scenario_start_pose(scenario, seed)
+            flt_params = {'scenario': scenario, 'seed': int(seed), 'enable_faults': bool(enable_faults)}
 
         keep_nearby = (ablation != 'no_keep_nearby')
         clear_view = (ablation != 'no_clear_view')
@@ -336,7 +466,7 @@ class EvalHarnessNode(Node):
             'enable_unseen_slowdown': slowdown,
         })
         self.set_params(self.cmd_param_cli, {'enable_final_cmd_check': cmd_check})
-        self.set_params(self.flt_param_cli, {'scenario': scenario, 'seed': int(seed), 'enable_faults': True})
+        self.set_params(self.flt_param_cli, flt_params)
 
         self.remove_entity('eval_obs')
         if obs is not None:
@@ -353,6 +483,8 @@ class EvalHarnessNode(Node):
             self._ep_path_dist = 0.0
             self._ep_last_xy = None
             self._ep_last_gt_s = -1e9
+            self._ep_fault_modes.clear()
+            self._ep_mem_diag = ''
             self._ep_active = True
 
         assert self.nav_client.wait_for_server(timeout_sec=10.0)
@@ -385,6 +517,7 @@ class EvalHarnessNode(Node):
         last_watch_wall = 0.0
         false_lane_time = 0.0
         false_logged = False
+        ep_diag_lines: List[str] = []
         while not rf.done() and (self.sim_now() - sim_start) < timeout_sim_sec:
             time.sleep(0.05)
             now_s = self.sim_now()
@@ -397,15 +530,15 @@ class EvalHarnessNode(Node):
                     last_watch_wall = now_wall
                     self.watch_obs.update(self._sim_stamp(), now_s, gt_snap, latest)
             if latest is not None:
-                false_segs = [
-                    s for s in latest.segments
-                    if (abs(0.5 * (s.start.y + s.end.y)) < 1.8) and (0.0 <= 0.5 * (s.start.x + s.end.x) <= 18.0)
-                ]
-                if false_segs and not false_logged and scenario == 'T1':
+                is_false = has_false_segment(latest.segments, tg, max_stripe_dist_m=0.35)
+                if is_false and not false_logged:
                     false_logged = True
-                    s0 = false_segs[0]
-                    print(f'[DEBUG T1] unexpected interior seg: id={s0.id} p=({s0.start.x:.2f},{s0.start.y:.2f})->({s0.end.x:.2f},{s0.end.y:.2f})', flush=True)
-                if last_seg_t is not None and false_segs:
+                    s0 = next(s for s in latest.segments if tg.dist_to_stripes(0.5*(s.start.x+s.end.x), 0.5*(s.start.y+s.end.y)) > 0.35)
+                    d0 = tg.dist_to_stripes(0.5*(s0.start.x+s0.end.x), 0.5*(s0.start.y+s0.end.y))
+                    msg_dbg = f'[DEBUG FALSE {policy}_{scenario}] id={s0.id} side={s0.side} d={d0:.2f} p=({s0.start.x:.2f},{s0.start.y:.2f})->({s0.end.x:.2f},{s0.end.y:.2f})'
+                    ep_diag_lines.append(msg_dbg)
+                    print(msg_dbg, flush=True)
+                if last_seg_t is not None and is_false:
                     false_lane_time += max(0.0, min(0.25, now_s - last_seg_t))
                 last_seg_t = now_s
 
@@ -420,6 +553,8 @@ class EvalHarnessNode(Node):
             crossings = self._ep_crossings
             max_cross_m = self._ep_max_cross_m
             path_dist = self._ep_path_dist
+            faults_seen = '+'.join(sorted(self._ep_fault_modes)) if self._ep_fault_modes else 'none'
+            mem_diag = self._ep_mem_diag or 'pre_kmax_max=0|evictions=0|dfut_diff_max=0|dfut_diff_events=0'
 
         completed = 0
         if rf.done():
@@ -430,7 +565,9 @@ class EvalHarnessNode(Node):
                     gp = self.gt_odom.pose.pose.position if self.gt_odom else None
                     seg_dump = [(round(0.5*(s.start.x+s.end.x),2), round(0.5*(s.start.y+s.end.y),2)) for s in (self.segs[-1].segments if self.segs else [])]
                 if gp is not None:
-                    print(f'[DEBUG {policy}_{scenario}] status={st} gt_end=({gp.x:.2f},{gp.y:.2f}) seg_mids={seg_dump[:15]}', flush=True)
+                    msg_st = f'[DEBUG {policy}_{scenario}] status={st} gt_end=({gp.x:.2f},{gp.y:.2f}) seg_mids={seg_dump[:15]}'
+                    ep_diag_lines.append(msg_st)
+                    print(msg_st, flush=True)
         else:
             cf = gh.cancel_goal_async()
             self.wait_future(cf, timeout_wall=5.0)
@@ -445,20 +582,27 @@ class EvalHarnessNode(Node):
         rtf = sim_dt / wall_dt
         avg_spd = path_dist / sim_dt
 
-        valid_ms = [m.compute_ms for m in self.infs if m.valid]
+        with self._lock:
+            valid_ms = [m.compute_ms for m in self.infs if m.valid]
         med_ms = float(statistics.median(valid_ms)) if valid_ms else 0.0
         p95_ms = float(np.percentile(valid_ms, 95)) if valid_ms else 0.0
 
         mppi_failures = 0
         missed_warn = 0
+        chunk = ''
         if os.path.exists(log_path):
             with open(log_path, 'rb') as f:
                 f.seek(log_off_before)
                 chunk = f.read().decode('utf-8', errors='ignore')
-                mppi_failures = chunk.count('Failed to make progress') + chunk.count('Aborting')
+                mppi_failures = count_mppi_failures(chunk)
                 missed_warn = chunk.count('Control loop missed its desired rate')
-        total_ticks = max(1, int(round(sim_dt * 10.0)))
+        # Nav2 Humble controller_server logs "Control loop missed" on wall-clock 10 Hz ticks, not sim time.
+        total_ticks = max(1, int(round(wall_dt * 10.0)))
         missed_pct = 100.0 * missed_warn / total_ticks
+        ep_log_path = ''
+        if ep_log_dir:
+            tag = f'{policy}_{scenario}_s{seed}_{ablation}{"" if enable_faults else "_off"}'
+            ep_log_path = save_episode_log(ep_log_dir, tag, chunk, ep_diag_lines)
 
         return {
             'policy': policy,
@@ -474,15 +618,23 @@ class EvalHarnessNode(Node):
             'critic_ms_p95': round(p95_ms, 3),
             'missed_deadlines_pct': round(missed_pct, 2),
             'real_time_factor': round(rtf, 3),
-            'notes': f'watch=1;ablation={ablation}' if self.watch_obs is not None else f'ablation={ablation}',
+            'notes': (
+                f'{"watch=1;" if self.watch_obs is not None else ""}'
+                f'ablation={ablation}'
+                f'{"" if enable_faults else ";faults=off"}'
+                f';faults_seen={faults_seen}'
+                f';mem_diag={mem_diag}'
+                f'{f";ep_log={os.path.basename(ep_log_path)}" if ep_log_path else ""}'
+            ),
         }
 
 
 _SIM_PROC_RE = re.compile(
     r'gz sim|rviz2|parameter_bridge|clock_throttle|controller_server|planner_server|'
-    r'bt_navigator|behavior_server|lifecycle_manager|lane_costmap_node|lane_memory_node|'
-    r'cmd_safety_node|lane_fault_node|ekf_node|navsat_transform|robot_state_publisher|'
-    r'static_transform_publisher|gps_relay|twist_to_stamped|lane_bev_carrot|ros2 launch'
+    r'bt_navigator|behavior_server|lifecycle_manager|lib/perception/lane_costmap|'
+    r'__node:=lane_costmap|lane_memory_node|cmd_safety_node|lane_fault_node|'
+    r'ekf_node|navsat_transform|robot_state_publisher|static_transform_publisher|'
+    r'gps_relay|twist_to_stamped|lane_bev_carrot|ros2 launch'
 )
 
 
@@ -533,6 +685,16 @@ def main(args=None):
     parser.add_argument('--watch', action='store_true',
                         help='Open Gazebo GUI and RViz live overlay (headless stays default; writes to separate CSV)')
     parser.add_argument('--resume', action='store_true')
+    parser.add_argument('--faults-off', action='store_true',
+                        help='Run with fault injection disabled (reachability check)')
+    parser.add_argument('--random-suite', action='store_true',
+                        help='Use scenario_gen.generate_scenario(seed) instead of fixed SCENARIOS')
+    parser.add_argument('--allow-final', action='store_true',
+                        help='Allow FINAL_SEEDS (100..119) with --random-suite after protocol approval')
+    parser.add_argument('--balanced', action='store_true',
+                        help='Iterate outer loop by seed with deterministic shuffled policy order')
+    parser.add_argument('--ep-log-dir', default=None,
+                        help='Directory for per-episode controller/sim logs (default: <out_dir>/logs)')
     parser.add_argument('--calibrate-drift', action='store_true')
     parsed, _ = parser.parse_known_args()
 
@@ -596,50 +758,79 @@ def main(args=None):
             node.calibrate_drift()
             return
 
-        done_keys = set()
-        write_header = not (parsed.resume and os.path.exists(out_path) and os.path.getsize(out_path) > 0)
-        if parsed.resume and os.path.exists(out_path):
-            with open(out_path, 'r', newline='') as f:
-                for row in csv.DictReader(f):
-                    done_keys.add((row['policy'], row['scenario'], int(row['seed']), row['notes']))
+        done_keys = load_resume_keys(out_path) if parsed.resume else set()
+        write_header = not (os.path.exists(out_path) and os.path.getsize(out_path) > 0)
 
         policies = [p.strip() for p in parsed.policies.split(',') if p.strip()]
-        scenarios = [s.strip().upper() for s in parsed.scenarios.split(',') if s.strip()]
+        scenarios = ['RANDOM'] if parsed.random_suite else [s.strip().upper() for s in parsed.scenarios.split(',') if s.strip()]
         seeds = parse_seeds(parsed.seeds)
         date_str = datetime.date.today().isoformat()
+        enable_faults = not parsed.faults_off
 
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+        ep_log_dir = parsed.ep_log_dir or os.path.join(os.path.dirname(os.path.abspath(out_path)), 'logs')
+        schedule: List[Tuple[str, str, int]] = []
+        if parsed.balanced:
+            for seed in seeds:
+                for policy in balanced_policy_order(policies, seed):
+                    for scen in scenarios:
+                        schedule.append((policy, scen, seed))
+        else:
+            for policy in policies:
+                for scen in scenarios:
+                    for seed in seeds:
+                        schedule.append((policy, scen, seed))
+
         with open(out_path, 'a', newline='') as f:
             writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
             if write_header:
                 writer.writeheader()
                 f.flush()
 
-            for policy in policies:
-                for scen in scenarios:
-                    for seed in seeds:
-                        note_tag = f'watch=1;ablation={parsed.ablation}' if parsed.watch else f'ablation={parsed.ablation}'
-                        if (policy, scen, seed, note_tag) in done_keys:
-                            continue
-                        res = node.run_episode(
-                            tg, policy, scen, seed, parsed.ablation, log_path=log_path,
-                        )
-                        row = {
-                            'run_id': f'{policy}_{scen}_s{seed}_{parsed.ablation}',
-                            'commit': commit,
-                            'date': date_str,
-                            'where': 'sim',
-                            **res,
-                        }
-                        writer.writerow(row)
-                        f.flush()
-                        print(
-                            f'[{row["run_id"]}] cross={row["crossings"]} max_pen={row["max_crossing_m"]:.3f} '
-                            f'done={row["completed"]} spd={row["avg_speed_mps"]:.3f} '
-                            f'false_t={row["false_lane_time_s"]:.2f} rtf={row["real_time_factor"]:.3f} '
-                            f'ms=({row["critic_ms_median"]:.2f}/{row["critic_ms_p95"]:.2f})',
-                            flush=True,
-                        )
+            for policy, scen, seed in schedule:
+                rand_sc = generate_scenario(seed, allow_final=parsed.allow_final) if parsed.random_suite else None
+                scen_label = f'R{seed}' if rand_sc is not None else scen
+                note_key = (
+                    f'{"watch=1;" if parsed.watch else ""}'
+                    f'ablation={parsed.ablation}'
+                    f'{"" if enable_faults else ";faults=off"}'
+                )
+                if (policy, scen_label, seed, note_key) in done_keys:
+                    continue
+                try:
+                    res = node.run_episode(
+                        tg, policy, scen_label, seed, parsed.ablation,
+                        log_path=log_path,
+                        enable_faults=enable_faults,
+                        random_scenario=rand_sc,
+                        ep_log_dir=ep_log_dir,
+                    )
+                except Exception as exc:
+                    print(f'[CRASH {policy}_{scen_label}_s{seed}] {exc}', flush=True)
+                    res = {
+                        'policy': policy, 'scenario': scen_label, 'seed': seed,
+                        'crossings': -1, 'max_crossing_m': -1.0, 'completed': 0,
+                        'avg_speed_mps': 0.0, 'false_lane_time_s': -1.0, 'mppi_failures': -1,
+                        'critic_ms_median': 0.0, 'critic_ms_p95': 0.0,
+                        'missed_deadlines_pct': 0.0, 'real_time_factor': 0.0,
+                        'notes': f'{note_key};crash={type(exc).__name__}',
+                    }
+                    row = build_csv_row(policy, scen_label, seed, parsed.ablation, commit, date_str, res)
+                    writer.writerow(row)
+                    f.flush()
+                    raise
+                row = build_csv_row(policy, scen_label, seed, parsed.ablation, commit, date_str, res)
+                writer.writerow(row)
+                f.flush()
+                print(
+                    f'[{row["run_id"]}] cross={row["crossings"]} max_pen={row["max_crossing_m"]:.3f} '
+                    f'done={row["completed"]} spd={row["avg_speed_mps"]:.3f} '
+                    f'false_t={row["false_lane_time_s"]:.2f} miss={row["missed_deadlines_pct"]:.2f}% '
+                    f'rtf={row["real_time_factor"]:.3f} '
+                    f'ms=({row["critic_ms_median"]:.2f}/{row["critic_ms_p95"]:.2f}) '
+                    f'[{row["notes"]}]',
+                    flush=True,
+                )
     finally:
         try:
             rclpy.shutdown()

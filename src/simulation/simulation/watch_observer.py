@@ -195,7 +195,7 @@ class WatchObserver:
             fp = PolygonStamped()
             fp.header.frame_id = 'map'
             fp.header.stamp = stamp
-            for bx, by in ((0.305, 0.330), (0.305, -0.330), (-0.340, -0.330), (-0.340, 0.330)):
+            for bx, by in ((0.345, 0.370), (0.345, -0.370), (-0.380, -0.370), (-0.380, 0.370)):
                 fp.polygon.points.append(Point32(
                     x=float(rx + c * bx - s * by),
                     y=float(ry + s * bx + c * by),

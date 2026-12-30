@@ -40,13 +40,26 @@ class LaneFaultNode(Node):
         self.declare_parameter('scenario', 'T1')
         self.declare_parameter('seed', 0)
         self.declare_parameter('enable_faults', True)
+        self.declare_parameter('custom_occlude_side', 'none')
+        self.declare_parameter('custom_occlude_start_x', 0.0)
+        self.declare_parameter('custom_occlude_len_m', 0.0)
+        self.declare_parameter('custom_clutter_count', 0)
 
         self._scenario = str(self.get_parameter('scenario').value).upper()
         self._seed = int(self.get_parameter('seed').value)
         self._enabled = bool(self.get_parameter('enable_faults').value)
+        self._custom_occ_side = str(self.get_parameter('custom_occlude_side').value).lower()
+        self._custom_occ_start = float(self.get_parameter('custom_occlude_start_x').value)
+        self._custom_occ_len = float(self.get_parameter('custom_occlude_len_m').value)
+        self._custom_clutter = int(self.get_parameter('custom_clutter_count').value)
 
         self._rng = random.Random(self._seed)
         self._np_rng = np.random.default_rng(self._seed)
+        self._jitter = 0.0
+        self._t5_phase = 0.0
+        self._t6_fx_off = 0.0
+        self._t8_phase = 0.0
+        self._sample_seed_jitter()
         self._gt_x = 0.0
         self._gt_y = 0.0
         self._trigger_t: Optional[float] = None
@@ -78,9 +91,18 @@ class LaneFaultNode(Node):
     def _now_sec(self) -> float:
         return self.get_clock().now().nanoseconds / 1e9
 
+    def _sample_seed_jitter(self):
+        # Continuous seeded randomness (same ranges as legacy mod-5/mod-3/mod-7, same for all methods)
+        jrng = random.Random(20_000 + int(self._seed))
+        self._jitter = jrng.uniform(-0.24, 0.24)
+        self._t5_phase = jrng.uniform(0.0, 1.05)
+        self._t6_fx_off = jrng.uniform(-0.15, 0.15)
+        self._t8_phase = jrng.uniform(0.0, 2.0 * math.pi)
+
     def _reset_state(self):
         self._rng = random.Random(self._seed)
         self._np_rng = np.random.default_rng(self._seed)
+        self._sample_seed_jitter()
         self._trigger_t = None
         self._false_frames_sent = 0
         self._clutter_ids_phase = 0
@@ -99,6 +121,14 @@ class LaneFaultNode(Node):
                 self._seed = int(p.value)
             elif p.name == 'enable_faults':
                 self._enabled = bool(p.value)
+            elif p.name == 'custom_occlude_side':
+                self._custom_occ_side = str(p.value).lower()
+            elif p.name == 'custom_occlude_start_x':
+                self._custom_occ_start = float(p.value)
+            elif p.name == 'custom_occlude_len_m':
+                self._custom_occ_len = float(p.value)
+            elif p.name == 'custom_clutter_count':
+                self._custom_clutter = int(p.value)
         self._reset_state()
         return SetParametersResult(successful=True)
 
@@ -119,18 +149,26 @@ class LaneFaultNode(Node):
     def _is_blind_frame(self) -> str:
         if not self._enabled or self._scenario == 'T1':
             return 'none'
-        jitter = (self._seed % 5) * 0.12 - 0.24
+        jitter = self._jitter
         now = self._now_sec()
-        if self._scenario == 'T2':
+        if self._scenario in ('T2', 'T2A'):
             # Right side occluded past x >= 1.5m so only left lane remains visible until obstacle forces right hug
             return 'occlude_right' if self._gt_x >= (1.5 + 0.3 * jitter) else 'none'
+        if self._scenario == 'T2B':
+            # Temporary right-side occlusion for 2.5 m of travel (stays below 4.0 m blind-stop limit)
+            trig = 1.5 + 0.3 * jitter
+            return 'occlude_right' if (trig <= self._gt_x <= trig + 2.5) else 'none'
+        if self._scenario == 'CUSTOM':
+            if self._custom_occ_side == 'right' and self._custom_occ_len > 0.0:
+                return 'occlude_right' if (self._custom_occ_start <= self._gt_x <= self._custom_occ_start + self._custom_occ_len) else 'none'
+            return 'none'
         if self._scenario == 'T3':
             return 'blackout' if self._window_active(17.5 + jitter, 3.5) else 'none'
         if self._scenario == 'T4':
             return 'glare' if self._window_active(3.2 + jitter, 3.0) else 'none'
         if self._scenario == 'T5':
             if 2.8 <= self._gt_x <= 7.8:
-                phase = (now + 0.15 * (self._seed % 7)) % 1.05
+                phase = (now + self._t5_phase) % 1.05
                 return 'blackout' if phase < 0.70 else 'none'
             return 'none'
         if self._scenario == 'T7':
@@ -184,7 +222,7 @@ class LaneFaultNode(Node):
 
         lat_bias = 0.0
         if self._scenario == 'T8':
-            lat_bias = 0.14 * math.sin(0.8 * self._now_sec() + 0.7 * self._seed)
+            lat_bias = 0.14 * math.sin(0.8 * self._now_sec() + self._t8_phase)
 
         for seg in msg.segments:
             if mode == 'occlude_right' and int(seg.side) == RIGHT:
@@ -213,7 +251,7 @@ class LaneFaultNode(Node):
         if self._scenario in ('T6', 'T10') and self._gt_x >= 1.4 and self._false_frames_sent < 3:
             fake_sent_now = True
             self._false_frames_sent += 1
-            fx = self._gt_x + 2.2 + 0.15 * ((self._seed % 3) - 1)
+            fx = self._gt_x + 2.2 + self._t6_fx_off
             for k in range(3):
                 y0 = -1.2 + k * 0.8
                 fake = LaneSegment()
@@ -231,6 +269,19 @@ class LaneFaultNode(Node):
             clutter_now = True
             base_x = self._gt_x + 6.5
             for k in range(32):
+                cx0 = base_x + 0.30 * k
+                cseg = LaneSegment()
+                cseg.id = 8000 + k
+                cseg.side = LEFT
+                cseg.source = OBSERVED
+                cseg.start = Point(x=float(cx0), y=2.45, z=0.0)
+                cseg.end = Point(x=float(cx0 + 0.22), y=2.45, z=0.0)
+                cseg.confidence = 0.85
+                out.segments.append(cseg)
+        elif self._scenario == 'CUSTOM' and self._custom_clutter > 0 and mode == 'occlude_right':
+            clutter_now = True
+            base_x = self._gt_x + 6.5
+            for k in range(self._custom_clutter):
                 cx0 = base_x + 0.30 * k
                 cseg = LaneSegment()
                 cseg.id = 8000 + k

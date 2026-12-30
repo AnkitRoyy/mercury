@@ -170,9 +170,9 @@ class TrackGeometry:
         rx: float,
         ry: float,
         ryaw: float,
-        front_m: float = 0.305,
-        rear_m: float = 0.340,
-        half_w_m: float = 0.330,
+        front_m: float = 0.275,
+        rear_m: float = 0.310,
+        half_w_m: float = 0.300,
     ) -> np.ndarray:
         c, s = math.cos(ryaw), math.sin(ryaw)
         local = np.array([
@@ -189,9 +189,9 @@ class TrackGeometry:
         rx: float,
         ry: float,
         ryaw: float,
-        front_m: float = 0.305,
-        rear_m: float = 0.340,
-        half_w_m: float = 0.330,
+        front_m: float = 0.275,
+        rear_m: float = 0.310,
+        half_w_m: float = 0.300,
     ) -> Tuple[bool, float]:
         corners = self.footprint_corners(rx, ry, ryaw, front_m, rear_m, half_w_m)
         max_pen = 0.0
@@ -242,3 +242,28 @@ class TrackGeometry:
                         if dx * dx + dy * dy <= max_l2:
                             segs.append((float(xy[u, 0]), float(xy[u, 1]), float(xy[v, 0]), float(xy[v, 1])))
         return segs
+
+    def _ensure_stripe_cache(self):
+        if hasattr(self, '_stripe_a'):
+            return
+        segs = self.stripe_segments()
+        arr = np.asarray(segs, dtype=np.float64) if segs else np.zeros((0, 4), dtype=np.float64)
+        self._stripe_a = arr[:, :2]
+        self._stripe_b = arr[:, 2:]
+        v = self._stripe_b - self._stripe_a
+        self._stripe_v = v
+        self._stripe_len2 = np.sum(v * v, axis=1)
+
+    def dist_to_stripes(self, px: float, py: float) -> float:
+        """Exact Euclidean distance from (px, py) to nearest GT painted white stripe segment."""
+        self._ensure_stripe_cache()
+        if len(self._stripe_a) == 0:
+            return float('inf')
+        wx = px - self._stripe_a[:, 0]
+        wy = py - self._stripe_a[:, 1]
+        t = np.zeros_like(self._stripe_len2)
+        nz = self._stripe_len2 > 1e-12
+        t[nz] = np.clip((wx[nz] * self._stripe_v[nz, 0] + wy[nz] * self._stripe_v[nz, 1]) / self._stripe_len2[nz], 0.0, 1.0)
+        dx = px - (self._stripe_a[:, 0] + t * self._stripe_v[:, 0])
+        dy = py - (self._stripe_a[:, 1] + t * self._stripe_v[:, 1])
+        return float(np.sqrt(np.min(dx * dx + dy * dy)))

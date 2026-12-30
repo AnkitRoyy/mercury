@@ -56,9 +56,9 @@ def clear_oriented_footprint(
     gh: int,
     robot_pos: Tuple[float, float],
     robot_fwd: Optional[Tuple[float, float]] = None,
-    front_m: float = 0.305,
-    rear_m: float = 0.340,
-    half_w_m: float = 0.330,
+    front_m: float = 0.345,
+    rear_m: float = 0.380,
+    half_w_m: float = 0.370,
     use_oriented: bool = True,
     radius_m: float = 0.80,
 ) -> None:
@@ -163,6 +163,8 @@ class LaneMemoryConfig:
     keep_nearby_dist_m: float = 1.5
     enable_clear_view_delete: bool = True
     blind_timeout_sec: float = 1.2
+    blind_reset_max_dist_m: float = 5.0
+    blind_reset_min_hits: int = 2
     slowdown_sigma_m: float = 0.09
     min_speed_limit_pct: float = 20.0
     max_blind_stop_dist_m: float = 4.0
@@ -184,6 +186,7 @@ class SegmentState:
     influence_now: float = 0.0
     influence_future: float = 0.0
     keep_value: float = 0.0
+    hit_count: int = 1
 
     @property
     def midpoint(self) -> Tuple[float, float]:
@@ -203,6 +206,10 @@ class LaneMemoryCore:
         self._last_robot_pos: Optional[Tuple[float, float]] = None
         self._last_observed_sec: Optional[float] = None
         self._blind_travel_m: float = 0.0
+        self.max_pre_kmax_count: int = 0
+        self.eviction_events: int = 0
+        self.max_dfut_vs_noinf_changed: int = 0
+        self.dfut_vs_noinf_events: int = 0
 
     @property
     def segments(self) -> List[SegmentState]:
@@ -214,6 +221,10 @@ class LaneMemoryCore:
         self._last_robot_pos = None
         self._last_observed_sec = None
         self._blind_travel_m = 0.0
+        self.max_pre_kmax_count = 0
+        self.eviction_events = 0
+        self.max_dfut_vs_noinf_changed = 0
+        self.dfut_vs_noinf_events = 0
 
     def _compute_sigma(self, d: float) -> float:
         if self.cfg.policy in ('fixed', 'fixed_long', 'path_distance'):
@@ -246,11 +257,14 @@ class LaneMemoryCore:
         return max(self.cfg.obs_llr_floor, self.cfg.obs_llr_gain * (2.0 * c - 1.0))
 
     def _find_best_match(self, side: int, mx: float, my: float,
-                         max_dist: float) -> Optional[SegmentState]:
+                         max_dist: float,
+                         exclude_ids: Optional[set] = None) -> Optional[SegmentState]:
         best_seg = None
         best_d = max_dist
         for seg in self._segments.values():
             if seg.side != side:
+                continue
+            if exclude_ids and seg.id in exclude_ids:
                 continue
             d = point_to_segment_dist(
                 mx, my, seg.start[0], seg.start[1], seg.end[0], seg.end[1])
@@ -260,11 +274,13 @@ class LaneMemoryCore:
         return best_seg
 
     def _remove_shifted_duplicate(self, side: int, start: Tuple[float, float],
-                                  end: Tuple[float, float], exclude_id: int) -> None:
-        """Replace older stale segments longitudinally adjacent on the same side to prevent double walls."""
+                                  end: Tuple[float, float], exclude_id: int,
+                                  exclude_ids: Optional[set] = None) -> None:
+        """Replace older stale segments truly overlapping longitudinally on the same side (double walls)."""
         dx = end[0] - start[0]
         dy = end[1] - start[1]
-        norm = max(1e-6, math.hypot(dx, dy))
+        seg_len = math.hypot(dx, dy)
+        norm = max(1e-6, seg_len)
         tx, ty = dx / norm, dy / norm
         nx, ny = -ty, tx
         mx = 0.5 * (start[0] + end[0])
@@ -273,12 +289,23 @@ class LaneMemoryCore:
         for sid, seg in self._segments.items():
             if sid == exclude_id or seg.side != side:
                 continue
+            if exclude_ids and sid in exclude_ids:
+                continue
             smx, smy = seg.midpoint
             rx, ry = smx - mx, smy - my
-            along = abs(rx * tx + ry * ty)
             across = abs(rx * nx + ry * ny)
-            if along <= 0.30 and 0.0 < across <= self.cfg.replace_lateral_band_m:
-                to_delete.append(sid)
+            if across < 0.08 or across > self.cfg.replace_lateral_band_m:
+                continue
+            s_len = math.hypot(seg.end[0] - seg.start[0], seg.end[1] - seg.start[1])
+            if seg_len <= 1e-3 or s_len <= 1e-3:
+                if abs(rx * tx + ry * ty) <= 0.10:
+                    to_delete.append(sid)
+            else:
+                p0 = (seg.start[0] - start[0]) * tx + (seg.start[1] - start[1]) * ty
+                p1 = (seg.end[0] - start[0]) * tx + (seg.end[1] - start[1]) * ty
+                ov = min(seg_len, max(p0, p1)) - max(0.0, min(p0, p1))
+                if ov >= 0.5 * min(seg_len, s_len):
+                    to_delete.append(sid)
         for sid in to_delete:
             del self._segments[sid]
 
@@ -303,7 +330,7 @@ class LaneMemoryCore:
             mx = 0.5 * (start[0] + end[0])
             my = 0.5 * (start[1] + end[1])
 
-            match = self._find_best_match(side, mx, my, self.cfg.match_dist_m)
+            match = self._find_best_match(side, mx, my, self.cfg.match_dist_m, observed_ids)
             if source == OBSERVED:
                 if match is not None:
                     match.start = start
@@ -313,6 +340,7 @@ class LaneMemoryCore:
                     match.distance_since_seen_m = 0.0
                     match.sigma_m = self.cfg.sigma_0
                     match.last_seen_sec = float(now_sec)
+                    match.hit_count += 1
                     match.log_odds = max(
                         self.cfg.log_odds_min,
                         min(self.cfg.log_odds_max, match.log_odds + self._obs_llr(conf)),
@@ -322,7 +350,7 @@ class LaneMemoryCore:
                         else sigmoid(match.log_odds)
                     )
                     observed_ids.add(match.id)
-                    self._remove_shifted_duplicate(side, start, end, match.id)
+                    self._remove_shifted_duplicate(side, start, end, match.id, observed_ids)
                 else:
                     sid = self._next_id
                     self._next_id += 1
@@ -349,14 +377,31 @@ class LaneMemoryCore:
                     )
                     self._segments[sid] = seg
                     observed_ids.add(sid)
-                    self._remove_shifted_duplicate(side, start, end, sid)
+                    self._remove_shifted_duplicate(side, start, end, sid, observed_ids)
             else:
                 # EXTRAPOLATED or COASTED: never refresh last_seen_sec, reset d, or boost log-odds.
                 if match is not None:
                     # Only tag source if not already a fresher observed segment.
                     pass
 
-        if observed_ids:
+        # Only reset blind distance/timer on confirmed local observations (never far clutter or 1-frame fakes).
+        # shortcut: blocks 1-frame fakes & clutter > blind_reset_max_dist_m; a persistent multi-frame fake within 5 m could still reset it.
+        confirmed_local = False
+        for sid in observed_ids:
+            seg = self._segments.get(sid)
+            if seg is None or seg.hit_count < self.cfg.blind_reset_min_hits:
+                continue
+            if self._last_robot_pos is not None:
+                rx, ry = self._last_robot_pos
+                d_r = point_to_segment_dist(
+                    rx, ry, seg.start[0], seg.start[1], seg.end[0], seg.end[1],
+                )
+                if d_r > self.cfg.blind_reset_max_dist_m:
+                    continue
+            confirmed_local = True
+            break
+
+        if confirmed_local:
             self._last_observed_sec = float(now_sec)
             self._blind_travel_m = 0.0
 
@@ -462,26 +507,50 @@ class LaneMemoryCore:
         for sid in dead:
             del self._segments[sid]
 
-        if len(self._segments) > self.cfg.max_segments:
-            overflow = len(self._segments) - self.cfg.max_segments
+        pre_kmax = len(self._segments)
+        if pre_kmax > self.max_pre_kmax_count:
+            self.max_pre_kmax_count = pre_kmax
+
+        if pre_kmax > self.cfg.max_segments:
+            self.eviction_events += 1
+            overflow = pre_kmax - self.cfg.max_segments
+            segs_list = list(self._segments.values())
+            # Read-only diagnostic: compare kept set under prob_kl_future vs prob_no_influence (no side effects).
+            ord_future = sorted(
+                segs_list,
+                key=lambda s: (
+                    1 if self._is_nearby(s) else 0,
+                    s.existence_prob * max(s.influence_now, s.influence_future),
+                    s.last_seen_sec,
+                ),
+            )
+            ord_noinf = sorted(
+                segs_list,
+                key=lambda s: (
+                    1 if self._is_nearby(s) else 0,
+                    s.existence_prob,
+                    -s.distance_since_seen_m,
+                    s.last_seen_sec,
+                ),
+            )
+            kept_fut = {s.id for s in ord_future[overflow:]}
+            kept_noinf = {s.id for s in ord_noinf[overflow:]}
+            diff_n = len(kept_fut - kept_noinf)
+            if diff_n > self.max_dfut_vs_noinf_changed:
+                self.max_dfut_vs_noinf_changed = diff_n
+            if diff_n > 0:
+                self.dfut_vs_noinf_events += 1
+
             if pol in ('prob_kl_now', 'prob_kl_future'):
                 ordered = sorted(
-                    self._segments.values(),
+                    segs_list,
                     key=lambda s: (1 if self._is_nearby(s) else 0, s.keep_value, s.last_seen_sec),
                 )
             elif pol == 'prob_no_influence':
-                ordered = sorted(
-                    self._segments.values(),
-                    key=lambda s: (
-                        1 if self._is_nearby(s) else 0,
-                        s.existence_prob,
-                        -s.distance_since_seen_m,
-                        s.last_seen_sec,
-                    ),
-                )
+                ordered = ord_noinf
             else:
                 ordered = sorted(
-                    self._segments.values(),
+                    segs_list,
                     key=lambda s: (1 if self._is_nearby(s) else 0, s.last_seen_sec, -s.distance_since_seen_m),
                 )
             for s in ordered[:overflow]:
@@ -497,9 +566,9 @@ def predict_crossing_risk(
     segments: Iterable[dict],
     lookahead_sec: float = 0.8,
     dt: float = 0.2,
-    front_m: float = 0.305,
-    rear_m: float = 0.340,
-    half_w_m: float = 0.330,
+    front_m: float = 0.345,
+    rear_m: float = 0.380,
+    half_w_m: float = 0.370,
     endcap_margin_m: float = 0.25,
 ) -> float:
     """Evaluate max P_cross over Ashwini 4 padded corners along a (vx, wz) rollout."""
@@ -552,10 +621,17 @@ def predict_crossing_risk(
                 wy = y + s * bx + c * by
                 px, py = wx - sx, wy - sy
                 proj_s = px * tx + py * ty
-                if proj_s < -endcap_margin_m or proj_s > length + endcap_margin_m:
+                end_dist = 0.0
+                if proj_s < 0.0:
+                    end_dist = -proj_s
+                elif proj_s > length:
+                    end_dist = proj_s - length
+                if end_dist > endcap_margin_m:
                     continue
                 signed_e = px * nx + py * ny
                 r = crossing_probability(signed_e, 0.0, sigma, p)
+                if end_dist > 0.0 and endcap_margin_m > 1e-5:
+                    r *= (1.0 - end_dist / endcap_margin_m)
                 if r > max_risk:
                     max_risk = r
     return max_risk
@@ -570,9 +646,9 @@ def filter_safe_cmd(
     segments: Iterable[dict],
     risk_threshold: float = 0.45,
     lookahead_sec: float = 0.8,
-    front_m: float = 0.305,
-    rear_m: float = 0.340,
-    half_w_m: float = 0.330,
+    front_m: float = 0.345,
+    rear_m: float = 0.380,
+    half_w_m: float = 0.370,
     vx_min: float = 0.0,
     vx_max: float = 0.12,
     wz_max: float = 0.25,

@@ -111,9 +111,9 @@ def test_rasterize_and_oriented_clear():
     clear_oriented_footprint(
         grid, -2.0, -2.0, 0.10, 40, 40,
         robot_pos=(0.0, 0.0), robot_fwd=(1.0, 0.0),
-        front_m=0.305, rear_m=0.340, half_w_m=0.330, use_oriented=True,
+        front_m=0.345, rear_m=0.380, half_w_m=0.370, use_oriented=True,
     )
-    # Center under robot cleared, point at x=0.45 m (> 0.305 m) remains lethal
+    # Center under robot cleared, point at x=0.45 m (> 0.345 m) remains lethal
     col_ahead = int(math.floor((0.45 - (-2.0)) / 0.10))
     row_mid = int(math.floor((0.0 - (-2.0)) / 0.10))
     assert grid[row_mid * 40 + col_ahead] == 100
@@ -170,6 +170,10 @@ def test_clear_view_toggle_blind_slowdown_and_cmd_safety():
     assert len(no_cv.segments) == 1
 
     # Blind slowdown clamps >= 20% (never 0) and flags stop past max_blind_stop_dist_m
+    no_cv.update_observations(
+        [{'side': RIGHT, 'source': OBSERVED, 'start': (2.0, -2.5), 'end': (2.2, -2.5), 'confidence': 0.9}],
+        now_sec=0.1,
+    )
     no_cv.step_odometry(0.0, 0.0)
     no_cv.step_odometry(2.0, 0.0)
     pct, stop, _, _, _ = no_cv.blind_status(now_sec=3.0, robot_pos=(2.0, 0.0))
@@ -188,3 +192,76 @@ def test_clear_view_toggle_blind_slowdown_and_cmd_safety():
     assert modified
     assert vx_s < 0.12 or wz_s > -0.20
     assert risk <= 0.45 or vx_s == 0.0
+
+
+def test_adjacent_segments_kept_while_overlapping_duplicate_replaced():
+    core = LaneMemoryCore(LaneMemoryConfig(policy='prob_kl_future'))
+    # Continuous line of adjacent ~0.20 m segments with small lateral noise
+    chain = [
+        {
+            'side': RIGHT,
+            'source': OBSERVED,
+            'start': (5.0 - 0.2 * i, -2.50 - 0.005 * (i % 2)),
+            'end': (4.8 - 0.2 * i, -2.50 - 0.005 * ((i + 1) % 2)),
+            'confidence': 0.9,
+        }
+        for i in range(10)
+    ]
+    core.update_observations(chain, now_sec=1.0)
+    assert len(core.segments) == 10
+
+    # Shifted overlapping double-wall (> match_dist_m laterally) replaces the stale overlapping segment only
+    core.update_observations(
+        [{'side': RIGHT, 'source': OBSERVED, 'start': (4.0, -2.20), 'end': (3.75, -2.20), 'confidence': 0.9}],
+        now_sec=2.0,
+    )
+    mids = [s.midpoint for s in core.segments]
+    assert any(abs(mx - 3.875) < 0.05 and abs(my + 2.20) < 0.05 for mx, my in mids)
+    assert not any(3.75 <= mx <= 4.0 and abs(my + 2.50) < 0.05 for mx, my in mids)
+    assert len(core.segments) == 10
+
+
+def test_predict_crossing_risk_endcap_taper_matches_cpp():
+    from lane_memory.memory_core import predict_crossing_risk
+
+    segs = [{'side': RIGHT, 'start': (0.0, -2.5), 'end': (1.0, -2.5), 'prob': 1.0, 'sigma': 0.05}]
+    r = predict_crossing_risk(
+        1.20, -2.17, 0.0, 0.0, 0.0, segs,
+        lookahead_sec=0.1, dt=0.1, front_m=0.0, rear_m=0.0, half_w_m=0.33, endcap_margin_m=0.25,
+    )
+    assert math.isclose(r, 0.10, abs_tol=1e-4)
+
+
+def test_blind_dist_ignores_far_and_single_frame_fakes():
+    core = LaneMemoryCore(LaneMemoryConfig(policy='prob_kl_future'))
+    core.step_odometry(0.0, 0.0)
+    # Establish real local observation (2 hits)
+    local_obs = [{'side': RIGHT, 'source': OBSERVED, 'start': (1.5, -2.5), 'end': (1.8, -2.5), 'confidence': 0.9}]
+    core.update_observations(local_obs, now_sec=0.0)
+    core.update_observations(local_obs, now_sec=0.1)
+    _, _, _, _, blind_0 = core.blind_status(now_sec=0.1, robot_pos=(0.0, 0.0))
+    assert math.isclose(blind_0, 0.0, abs_tol=1e-9)
+
+    # Advance 2.0 m blind
+    core.step_odometry(2.0, 0.0)
+    # Far-away clutter (> 5.0 m away) repeated 4x must NOT reset blind distance
+    far_clutter = [{'side': LEFT, 'source': OBSERVED, 'start': (9.0, 2.45), 'end': (9.3, 2.45), 'confidence': 0.85}]
+    for k in range(4):
+        core.update_observations(far_clutter, now_sec=1.0 + 0.1 * k)
+    _, _, _, _, blind_far = core.blind_status(now_sec=1.4, robot_pos=(2.0, 0.0))
+    assert math.isclose(blind_far, 2.0, abs_tol=1e-6)
+
+    # Single-frame spurious local fake (hit_count == 1) must NOT reset blind distance
+    core.update_observations(
+        [{'side': LEFT, 'source': OBSERVED, 'start': (3.5, 0.0), 'end': (3.7, 0.0), 'confidence': 0.65}],
+        now_sec=1.5,
+    )
+    _, _, _, _, blind_fake = core.blind_status(now_sec=1.5, robot_pos=(2.0, 0.0))
+    assert math.isclose(blind_fake, 2.0, abs_tol=1e-6)
+
+    # Confirmed local real segment (hit_count >= 2 within 5.0 m) DOES reset blind distance
+    real_ahead = [{'side': RIGHT, 'source': OBSERVED, 'start': (4.0, -2.5), 'end': (4.3, -2.5), 'confidence': 0.9}]
+    core.update_observations(real_ahead, now_sec=1.6)
+    core.update_observations(real_ahead, now_sec=1.7)
+    _, _, _, _, blind_ok = core.blind_status(now_sec=1.7, robot_pos=(2.0, 0.0))
+    assert math.isclose(blind_ok, 0.0, abs_tol=1e-9)
