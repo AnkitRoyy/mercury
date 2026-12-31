@@ -1,0 +1,63 @@
+[INFO] [1798695402.400851488] [gz_ros2_control]: connected to service!! robot_state_publisher asking for robot_description
+[INFO] [1798695402.401712938] [gz_ros2_control]: Received URDF from param server
+[INFO] [1798695402.410655640] [gz_ros2_control]: The position_proportional_gain has been set to: 0.1
+[INFO] [1798695402.411125438] [gz_ros2_control]: Loading joint: left_wheel_joint
+[INFO] [1798695402.411182963] [gz_ros2_control]: 	State:
+[INFO] [1798695402.411194106] [gz_ros2_control]: 		 position
+[INFO] [1798695402.411267251] [gz_ros2_control]: 		 velocity
+[INFO] [1798695402.411300345] [gz_ros2_control]: 	Command:
+[INFO] [1798695402.411305769] [gz_ros2_control]: 		 velocity
+[INFO] [1798695402.411603474] [gz_ros2_control]: Loading joint: right_wheel_joint
+[INFO] [1798695402.411613881] [gz_ros2_control]: 	State:
+[INFO] [1798695402.411619462] [gz_ros2_control]: 		 position
+[INFO] [1798695402.411625878] [gz_ros2_control]: 		 velocity
+[INFO] [1798695402.411631044] [gz_ros2_control]: 	Command:
+[INFO] [1798695402.411635471] [gz_ros2_control]: 		 velocity
+[INFO] [1798695402.411677370] [gz_ros2_control]: Loading joint: pan_joint
+[INFO] [1798695402.411684852] [gz_ros2_control]: 	State:
+[INFO] [1798695402.411689399] [gz_ros2_control]: 		 position
+[INFO] [1798695402.411695118] [gz_ros2_control]: 		 velocity
+[INFO] [1798695402.411700119] [gz_ros2_control]: 	Command:
+[INFO] [1798695402.411704809] [gz_ros2_control]: 		 position
+[INFO] [1798695402.411721447] [gz_ros2_control]: Loading joint: tilt_base_joint
+[INFO] [1798695402.411728322] [gz_ros2_control]: 	State:
+[INFO] [1798695402.411732997] [gz_ros2_control]: 		 position
+[INFO] [1798695402.411737971] [gz_ros2_control]: 		 velocity
+[INFO] [1798695402.411742497] [gz_ros2_control]: 	Command:
+[INFO] [1798695402.411746688] [gz_ros2_control]: 		 position
+[INFO] [1798695402.413109845] [gz_ros2_control]: Loading sensor: imu_sensor
+[INFO] [1798695402.413529218] [gz_ros2_control]: 	State:
+[WARN] [1798695402.413838817] [gz_ros2_control]: IMU sensor 'imu_sensor' not found in hardware_info, skipping.
+[INFO] [1798695402.414056247] [resource_manager]: Initialize hardware 'DiffDriveSystem' 
+[INFO] [1798695402.414391311] [resource_manager]: Successful initialization of hardware 'DiffDriveSystem'
+[INFO] [1798695402.414477249] [resource_manager]: 'configure' hardware 'DiffDriveSystem' 
+[INFO] [1798695402.414482274] [gz_ros2_control]: System Successfully configured!
+[INFO] [1798695402.414498405] [resource_manager]: Successful 'configure' of hardware 'DiffDriveSystem'
+[INFO] [1798695402.414503418] [resource_manager]: 'activate' hardware 'DiffDriveSystem' 
+[INFO] [1798695402.414510195] [resource_manager]: Successful 'activate' of hardware 'DiffDriveSystem'
+[INFO] [1798695402.414517693] [gz_ros2_control]: Loading controller_manager
+[WARN] [1798695402.505876115] [gz_ros2_control]:  Desired controller update period (0.01 s) is slower than the gazebo simulation period (0.001 s).
+[WARN] [1798695405.498623025] [controller_manager.rclcpp]: failed to send response to /controller_manager/list_controllers (timeout): client will not receive response, at ./src/rmw_response.cpp:154, at ./src/rcl/service.c:314
+[INFO] [1798695406.408805127] [controller_manager]: Loading controller 'turret_controller'
+[INFO] [1798695406.432451845] [controller_manager]: Configuring controller 'turret_controller'
+[INFO] [1798695406.434453804] [turret_controller]: configure successful
+[INFO] [1798695406.440796099] [controller_manager]: Loading controller 'joint_state_broadcaster'
+[INFO] [1798695406.470116347] [turret_controller]: activate successful
+[INFO] [1798695406.480369956] [controller_manager]: Configuring controller 'joint_state_broadcaster'
+[INFO] [1798695406.480464357] [joint_state_broadcaster]: 'joints' or 'interfaces' parameter is empty. All available state interfaces will be published
+[INFO] [1798695415.413070711] [controller_manager]: Loading controller 'diff_drive_controller'
+[INFO] [1798695415.437286061] [controller_manager]: Configuring controller 'diff_drive_controller'
+[INFO] [1798695471.116404279] [rclcpp]: signal_handler(SIGINT/SIGTERM)
+[INFO] [1798695471.116523687] [controller_manager]: Shutdown request received....
+[INFO] [1798695471.116592056] [controller_manager]: Shutting down all controllers in the controller manager.
+[INFO] [1798695471.116613142] [controller_manager]: Deactivating controller 'turret_controller'
+[INFO] [1798695471.116650752] [controller_manager]: Shutting down controller 'turret_controller'
+[INFO] [1798695471.116671710] [controller_manager]: Deactivating controller 'joint_state_broadcaster'
+[INFO] [1798695471.116683284] [controller_manager]: Shutting down controller 'joint_state_broadcaster'
+[INFO] [1798695471.116691665] [controller_manager]: Deactivating controller 'diff_drive_controller'
+[INFO] [1798695471.116706335] [controller_manager]: Shutting down controller 'diff_drive_controller'
+[INFO] [1798695471.116722625] [resource_manager]: 'deactivate' hardware 'DiffDriveSystem' 
+[INFO] [1798695471.116734183] [resource_manager]: Successful 'deactivate' of hardware 'DiffDriveSystem'
+[INFO] [1798695471.116736444] [resource_manager]: 'shutdown' hardware 'DiffDriveSystem' 
+[INFO] [1798695471.116738966] [resource_manager]: Successful 'shutdown' of hardware 'DiffDriveSystem'
+[INFO] [1798695471.116740896] [controller_manager]: Shutting down the controller manager.

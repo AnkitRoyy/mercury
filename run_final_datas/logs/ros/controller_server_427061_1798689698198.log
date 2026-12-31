@@ -1,0 +1,67 @@
+[INFO] [1798689698.224269856] [controller_server]: 
+	controller_server lifecycle node launched. 
+	Waiting on external lifecycle transitions to activate
+	See https://design.ros2.org/articles/node_lifecycle.html for more information.
+[INFO] [1798689698.229399908] [controller_server]: Creating controller server
+[INFO] [1798689698.238684433] [local_costmap.local_costmap]: 
+	local_costmap lifecycle node launched. 
+	Waiting on external lifecycle transitions to activate
+	See https://design.ros2.org/articles/node_lifecycle.html for more information.
+[INFO] [1798689698.239271493] [local_costmap.local_costmap]: Creating Costmap
+[INFO] [1798689698.598383926] [controller_server]: Configuring controller interface
+[INFO] [1798689698.598570058] [controller_server]: getting goal checker plugins..
+[INFO] [1798689698.598635491] [controller_server]: Controller frequency set to 10.0000Hz
+[INFO] [1798689698.598665377] [local_costmap.local_costmap]: Configuring
+[INFO] [1798689698.602341569] [local_costmap.local_costmap]: Using plugin "obstacle_layer"
+[INFO] [1798689698.607808275] [local_costmap.local_costmap]: Subscribed to Topics: scan
+[INFO] [1798689698.613276657] [local_costmap.local_costmap]: Initialized plugin "obstacle_layer"
+[INFO] [1798689698.613322998] [local_costmap.local_costmap]: Using plugin "inflation_layer"
+[INFO] [1798689698.615374920] [local_costmap.local_costmap]: Initialized plugin "inflation_layer"
+[INFO] [1798689698.627411882] [controller_server]: Created progress_checker : progress_checker of type nav2_controller::SimpleProgressChecker
+[INFO] [1798689698.629846023] [controller_server]: Created goal checker : goal_checker of type nav2_controller::SimpleGoalChecker
+[INFO] [1798689698.631678995] [controller_server]: Controller Server has goal_checker  goal checkers available.
+[INFO] [1798689698.632693204] [controller_server]: Created controller : FollowPath of type nav2_mppi_controller::MPPIController
+[INFO] [1798689698.635848020] [controller_server]: Controller period is equal to model dt. Control sequence shifting is ON
+[INFO] [1798689698.638099802] [controller_server]: ConstraintCritic instantiated with 1 power and 4.000000 weight.
+[INFO] [1798689698.638603520] [controller_server]: Critic loaded : mppi::critics::ConstraintCritic
+[INFO] [1798689698.639918363] [controller_server]: InflationCostCritic instantiated with 1 power and 300.000000 / 0.015000 weights. Critic will collision check based on footprint cost.
+[INFO] [1798689698.639954459] [controller_server]: Critic loaded : mppi::critics::CostCritic
+[INFO] [1798689698.640104072] [controller_server]: GoalCritic instantiated with 1 power and 8.000000 weight.
+[INFO] [1798689698.640115529] [controller_server]: Critic loaded : mppi::critics::GoalCritic
+[INFO] [1798689698.640212506] [controller_server]: GoalAngleCritic instantiated with 1 power, 1.500000 weight, and 0.500000 angular threshold.
+[INFO] [1798689698.640222188] [controller_server]: Critic loaded : mppi::critics::GoalAngleCritic
+[INFO] [1798689698.640883508] [controller_server]: ReferenceTrajectoryCritic instantiated with 1 power and 4.000000 weight
+[INFO] [1798689698.640904761] [controller_server]: Critic loaded : mppi::critics::PathAlignCritic
+[INFO] [1798689698.641482514] [controller_server]: Critic loaded : mppi::critics::PathFollowCritic
+[INFO] [1798689698.641635532] [controller_server]: PreferForwardCritic instantiated with 1 power and 5.000000 weight.
+[INFO] [1798689698.641651102] [controller_server]: Critic loaded : mppi::critics::PreferForwardCritic
+[INFO] [1798689698.642665022] [controller_server]: PathAngleCritic instantiated with 1 power and 4.000000 weight. Reversing not allowed.
+[INFO] [1798689698.642689551] [controller_server]: Critic loaded : mppi::critics::PathAngleCritic
+[INFO] [1798689698.642822141] [controller_server]: TwirlingCritic instantiated with 1 power and 1.500000 weight.
+[INFO] [1798689698.642831494] [controller_server]: Critic loaded : mppi::critics::TwirlingCritic
+[INFO] [1798689698.646225853] [controller_server]: LaneCrossCritic initialized (weight=50.00, power=1, step=2)
+[INFO] [1798689698.646267261] [controller_server]: Critic loaded : mppi::critics::LaneCrossCritic
+[INFO] [1798689698.648732418] [controller_server]: LaneInfluenceCritic initialized (last/read-only, temp=0.300, gamma=0.00135)
+[INFO] [1798689698.648763123] [controller_server]: Critic loaded : mppi::critics::LaneInfluenceCritic
+[INFO] [1798689698.652012752] [controller_server]: Optimizer reset
+[INFO] [1798689698.659109392] [MPPIController]: Configured MPPI Controller: FollowPath
+[INFO] [1798689698.659131074] [controller_server]: Controller Server has FollowPath  controllers available.
+[INFO] [1798689702.911155252] [controller_server]: Activating
+[INFO] [1798689702.911197784] [local_costmap.local_costmap]: Activating
+[INFO] [1798689702.911210858] [local_costmap.local_costmap]: Checking transform
+[INFO] [1798689702.911350001] [local_costmap.local_costmap]: start
+[WARN] [1798689703.012454206] [controller_server]: Parameter controller_server.verbose not found
+[INFO] [1798689703.014601133] [controller_server]: Optimizer reset
+[INFO] [1798689703.014854579] [MPPIController]: Activated MPPI Controller: FollowPath
+[INFO] [1798689703.014881402] [controller_server]: Creating bond (controller_server) to lifecycle manager.
+[WARN] [1798689711.711578533] [local_costmap.local_costmap]: Sensor origin at (0.22, 0.00) is out of map bounds (12.00, -3.95) to (19.98, 4.03). The costmap cannot raytrace for it.
+[WARN] [1798689711.811480716] [local_costmap.local_costmap]: Sensor origin at (0.22, 0.00) is out of map bounds (12.00, -3.95) to (19.98, 4.03). The costmap cannot raytrace for it.
+[INFO] [1798689712.052965873] [local_costmap.local_costmap]: Received request to clear entirely the local_costmap
+[INFO] [1798689714.085348741] [controller_server]: Received a goal, begin computing control effort.
+[WARN] [1798689714.085436105] [controller_server]: No goal checker was specified in parameter 'current_goal_checker'. Server will use only plugin loaded goal_checker . This warning will appear once.
+[INFO] [1798689714.087357276] [controller_server]: Optimizer reset
+[ERROR] [1798689714.087491554] [controller_server]: Resulting plan has 0 poses in it.
+[WARN] [1798689714.087591234] [controller_server]: [follow_path] [ActionServer] Aborting handle.
+[INFO] [1798689714.184763767] [local_costmap.local_costmap]: Received request to clear entirely the local_costmap
+[INFO] [1798689714.185294361] [controller_server]: Received a goal, begin computing control effort.
+[ERROR] [1798689714.215462094] [controller_server]: Resulting plan has 0 poses in it.

@@ -1,0 +1,33 @@
+ekf_filter_node:
+  ros__parameters:
+
+    use_sim_time: true
+
+    frequency: 50.0
+    two_d_mode: true
+
+    publish_tf: true
+
+    map_frame: map
+    odom_frame: odom
+    base_link_frame: base_link
+    world_frame: odom
+
+    odom0: /odom
+    odom0_config: [false, false, false,
+                   false, false, false,
+                   true, false, false,
+                   false, false, false,
+                   false, false, false]
+
+    imu0: /imu
+    imu0_config: [false, false, false,
+                  false, false, false,
+                  false, false, false,
+                  true, true, true,
+                  false, false, false]
+
+    imu0_remove_gravitational_acceleration: true
+
+    # Note: Do NOT fuse /odometry/gps into world_frame: odom (causes local costmap & odom jumps).
+    # Global map -> odom alignment is handled by slam_toolbox.

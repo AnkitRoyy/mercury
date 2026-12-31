@@ -1,0 +1,111 @@
+[INFO] [1798666316.017901280] [controller_server]: 
+	controller_server lifecycle node launched. 
+	Waiting on external lifecycle transitions to activate
+	See https://design.ros2.org/articles/node_lifecycle.html for more information.
+[INFO] [1798666316.023996104] [controller_server]: Creating controller server
+[INFO] [1798666316.036679006] [local_costmap.local_costmap]: 
+	local_costmap lifecycle node launched. 
+	Waiting on external lifecycle transitions to activate
+	See https://design.ros2.org/articles/node_lifecycle.html for more information.
+[INFO] [1798666316.037255053] [local_costmap.local_costmap]: Creating Costmap
+[INFO] [1798666316.501658811] [controller_server]: Configuring controller interface
+[INFO] [1798666316.501913911] [controller_server]: getting goal checker plugins..
+[INFO] [1798666316.502268288] [controller_server]: Controller frequency set to 10.0000Hz
+[INFO] [1798666316.502304819] [local_costmap.local_costmap]: Configuring
+[INFO] [1798666316.506969454] [local_costmap.local_costmap]: Using plugin "obstacle_layer"
+[INFO] [1798666316.510036290] [local_costmap.local_costmap]: Subscribed to Topics: scan
+[INFO] [1798666316.512192932] [local_costmap.local_costmap]: Initialized plugin "obstacle_layer"
+[INFO] [1798666316.512224106] [local_costmap.local_costmap]: Using plugin "inflation_layer"
+[INFO] [1798666316.512846792] [local_costmap.local_costmap]: Initialized plugin "inflation_layer"
+[INFO] [1798666316.523481451] [controller_server]: Created progress_checker : progress_checker of type nav2_controller::SimpleProgressChecker
+[INFO] [1798666316.525306300] [controller_server]: Created goal checker : goal_checker of type nav2_controller::SimpleGoalChecker
+[INFO] [1798666316.525884413] [controller_server]: Controller Server has goal_checker  goal checkers available.
+[INFO] [1798666316.528552681] [controller_server]: Created controller : FollowPath of type nav2_mppi_controller::MPPIController
+[INFO] [1798666316.531266504] [controller_server]: Controller period is equal to model dt. Control sequence shifting is ON
+[INFO] [1798666316.535823117] [controller_server]: ConstraintCritic instantiated with 1 power and 4.000000 weight.
+[INFO] [1798666316.535933403] [controller_server]: Critic loaded : mppi::critics::ConstraintCritic
+[INFO] [1798666316.537533420] [controller_server]: InflationCostCritic instantiated with 1 power and 300.000000 / 0.015000 weights. Critic will collision check based on footprint cost.
+[INFO] [1798666316.537603272] [controller_server]: Critic loaded : mppi::critics::CostCritic
+[INFO] [1798666316.538232128] [controller_server]: GoalCritic instantiated with 1 power and 8.000000 weight.
+[INFO] [1798666316.538282263] [controller_server]: Critic loaded : mppi::critics::GoalCritic
+[INFO] [1798666316.538814862] [controller_server]: GoalAngleCritic instantiated with 1 power, 1.500000 weight, and 0.500000 angular threshold.
+[INFO] [1798666316.538861401] [controller_server]: Critic loaded : mppi::critics::GoalAngleCritic
+[INFO] [1798666316.539893847] [controller_server]: ReferenceTrajectoryCritic instantiated with 1 power and 4.000000 weight
+[INFO] [1798666316.539948854] [controller_server]: Critic loaded : mppi::critics::PathAlignCritic
+[INFO] [1798666316.540760835] [controller_server]: Critic loaded : mppi::critics::PathFollowCritic
+[INFO] [1798666316.541763893] [controller_server]: PreferForwardCritic instantiated with 1 power and 5.000000 weight.
+[INFO] [1798666316.541836041] [controller_server]: Critic loaded : mppi::critics::PreferForwardCritic
+[INFO] [1798666316.542884464] [controller_server]: PathAngleCritic instantiated with 1 power and 4.000000 weight. Reversing not allowed.
+[INFO] [1798666316.542939148] [controller_server]: Critic loaded : mppi::critics::PathAngleCritic
+[INFO] [1798666316.543420122] [controller_server]: TwirlingCritic instantiated with 1 power and 1.500000 weight.
+[INFO] [1798666316.543459685] [controller_server]: Critic loaded : mppi::critics::TwirlingCritic
+[INFO] [1798666316.551503557] [controller_server]: LaneCrossCritic initialized (weight=50.00, power=1, step=2)
+[INFO] [1798666316.551592298] [controller_server]: Critic loaded : mppi::critics::LaneCrossCritic
+[INFO] [1798666316.556486139] [controller_server]: LaneInfluenceCritic initialized (last/read-only, temp=0.300, gamma=0.00135)
+[INFO] [1798666316.556529793] [controller_server]: Critic loaded : mppi::critics::LaneInfluenceCritic
+[INFO] [1798666316.559984654] [controller_server]: Optimizer reset
+[INFO] [1798666316.563141777] [MPPIController]: Configured MPPI Controller: FollowPath
+[INFO] [1798666316.563167773] [controller_server]: Controller Server has FollowPath  controllers available.
+[INFO] [1798666323.304200996] [controller_server]: Activating
+[INFO] [1798666323.304239688] [local_costmap.local_costmap]: Activating
+[INFO] [1798666323.304251764] [local_costmap.local_costmap]: Checking transform
+[INFO] [1798666323.304363133] [local_costmap.local_costmap]: start
+[WARN] [1798666323.405108264] [controller_server]: Parameter controller_server.verbose not found
+[INFO] [1798666323.407056368] [controller_server]: Optimizer reset
+[INFO] [1798666323.407215154] [MPPIController]: Activated MPPI Controller: FollowPath
+[INFO] [1798666323.407235757] [controller_server]: Creating bond (controller_server) to lifecycle manager.
+[INFO] [1798666330.926651425] [local_costmap.local_costmap]: Received request to clear entirely the local_costmap
+[INFO] [1798666332.930692723] [controller_server]: Received a goal, begin computing control effort.
+[WARN] [1798666332.930756556] [controller_server]: No goal checker was specified in parameter 'current_goal_checker'. Server will use only plugin loaded goal_checker . This warning will appear once.
+[INFO] [1798666332.932785758] [controller_server]: Optimizer reset
+[INFO] [1798666334.130870224] [controller_server]: Passing new path to controller.
+[INFO] [1798666335.230858441] [controller_server]: Passing new path to controller.
+[INFO] [1798666336.430891901] [controller_server]: Passing new path to controller.
+[INFO] [1798666337.530861599] [controller_server]: Passing new path to controller.
+[INFO] [1798666338.730857423] [controller_server]: Passing new path to controller.
+[INFO] [1798666339.830855729] [controller_server]: Passing new path to controller.
+[INFO] [1798666341.030854366] [controller_server]: Passing new path to controller.
+[INFO] [1798666342.130872364] [controller_server]: Passing new path to controller.
+[INFO] [1798666343.230862400] [controller_server]: Passing new path to controller.
+[INFO] [1798666344.430871768] [controller_server]: Passing new path to controller.
+[INFO] [1798666345.530879684] [controller_server]: Passing new path to controller.
+[INFO] [1798666346.730871630] [controller_server]: Passing new path to controller.
+[INFO] [1798666347.830849341] [controller_server]: Passing new path to controller.
+[INFO] [1798666349.030855344] [controller_server]: Passing new path to controller.
+[INFO] [1798666350.130860831] [controller_server]: Passing new path to controller.
+[INFO] [1798666351.330859697] [controller_server]: Passing new path to controller.
+[INFO] [1798666352.430872058] [controller_server]: Passing new path to controller.
+[INFO] [1798666353.630872305] [controller_server]: Passing new path to controller.
+[INFO] [1798666354.730848204] [controller_server]: Passing new path to controller.
+[INFO] [1798666355.930851207] [controller_server]: Passing new path to controller.
+[INFO] [1798666357.030855204] [controller_server]: Passing new path to controller.
+[INFO] [1798666358.230871272] [controller_server]: Passing new path to controller.
+[INFO] [1798666359.330860074] [controller_server]: Passing new path to controller.
+[INFO] [1798666360.530863601] [controller_server]: Passing new path to controller.
+[INFO] [1798666361.630872369] [controller_server]: Passing new path to controller.
+[INFO] [1798666362.830891056] [controller_server]: Passing new path to controller.
+[INFO] [1798666363.930856387] [controller_server]: Passing new path to controller.
+[INFO] [1798666365.130887098] [controller_server]: Passing new path to controller.
+[INFO] [1798666366.230859473] [controller_server]: Passing new path to controller.
+[INFO] [1798666367.430876836] [controller_server]: Passing new path to controller.
+[INFO] [1798666368.530869157] [controller_server]: Passing new path to controller.
+[INFO] [1798666369.730898718] [controller_server]: Passing new path to controller.
+[INFO] [1798666370.930879870] [controller_server]: Passing new path to controller.
+[INFO] [1798666372.030868650] [controller_server]: Passing new path to controller.
+[INFO] [1798666373.130863061] [controller_server]: Passing new path to controller.
+[INFO] [1798666374.330856624] [controller_server]: Passing new path to controller.
+[INFO] [1798666375.430853505] [controller_server]: Passing new path to controller.
+[INFO] [1798666376.530868362] [controller_server]: Passing new path to controller.
+[INFO] [1798666377.630871466] [controller_server]: Passing new path to controller.
+[INFO] [1798666378.830873448] [controller_server]: Passing new path to controller.
+[INFO] [1798666379.930866758] [controller_server]: Passing new path to controller.
+[INFO] [1798666381.130868547] [controller_server]: Passing new path to controller.
+[INFO] [1798666382.230892608] [controller_server]: Passing new path to controller.
+[INFO] [1798666383.330850739] [controller_server]: Passing new path to controller.
+[INFO] [1798666384.530860590] [controller_server]: Passing new path to controller.
+[INFO] [1798666385.335014778] [controller_server]: Reached the goal!
+[INFO] [1798666385.537932573] [rclcpp]: signal_handler(SIGINT/SIGTERM)
+[INFO] [1798666385.538091024] [controller_server]: Running Nav2 LifecycleNode rcl preshutdown (controller_server)
+[INFO] [1798666385.538177349] [controller_server]: Deactivating
+[INFO] [1798666385.538210379] [MPPIController]: Deactivated MPPI Controller: FollowPath
+[INFO] [1798666385.538229203] [local_costmap.local_costmap]: Deactivating

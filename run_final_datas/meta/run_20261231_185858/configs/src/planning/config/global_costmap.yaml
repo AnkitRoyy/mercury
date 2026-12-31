@@ -1,0 +1,78 @@
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      use_sim_time: True
+      global_frame: map
+      robot_base_frame: base_link
+
+      update_frequency: 2.0
+      publish_frequency: 1.0
+      transform_tolerance: 0.5      # ← add this
+
+      rolling_window: false
+
+      # unknown_cost_value: 100
+
+      # Fixed size — matches lane/pothole costmap publishers exactly.
+      # DO NOT add a static_layer for /map (SLAM) here — SLAM publishes
+      # at 0.05m resolution which conflicts with our 0.10m costmaps and
+      # causes the costmap to oscillate between sizes, aborting all goals.
+      # SLAM is used for LOCALIZATION only (EKF + slam_toolbox).
+      # Navigable space is defined by lane_layer (road boundaries).
+      width:      150
+      height:     150
+      resolution: 0.10
+      origin_x:  -75.0
+      origin_y:  -75.0
+
+      # Bot is 0.68m (L) x 0.70m (W) -> half-extents ±0.34m (x), ±0.35m (y)
+      # Inscribed radius ≈ 0.37m, circumscribed radius ≈ 0.53m (with 0.03m padding -> 0.74m x 0.76m envelope).
+      footprint: "[[0.34, 0.35], [0.34, -0.35], [-0.34, -0.35], [-0.34, 0.35]]"
+      footprint_padding: 0.07
+
+      plugins:
+        - lane_layer
+        - obstacle_layer
+        - inflation_layer
+
+      # Lane boundary lethal cells — keeps robot inside the track.
+      # Published by lane_costmap_node at 700×700 @ 0.10m.
+      lane_layer:
+        plugin: "nav2_costmap_2d::StaticLayer"
+        enabled: True
+        map_topic: /perception/road_costmap
+        map_subscribe_transient_local: True
+        subscribe_to_updates: False
+
+      # Pothole lethal circles — persistent, grows as robot explores track.
+      # Published by pothole_costmap_node at 700×700 @ 0.10m.
+      pothole_layer:
+        plugin: "nav2_costmap_2d::StaticLayer"
+        enabled: False
+        map_topic: /perception/pothole_costmap
+        map_subscribe_transient_local: True
+        subscribe_to_updates: True
+
+      # LiDAR obstacles (drums, walls, people) — global marking.
+      obstacle_layer:
+        plugin: "nav2_costmap_2d::ObstacleLayer"
+        enabled: True
+        observation_sources: scan
+        scan:
+          topic: /scan
+          sensor_frame: laser_link
+          data_type: LaserScan
+          max_obstacle_height: 2.0
+          min_obstacle_height: 0.05
+          obstacle_min_range: 0.50      # Detect front obstacles closer to bumper while skipping immediate mast/chassis hits
+          obstacle_max_range: 8.0
+          clearing: True
+          marking: True
+          raytrace_min_range: 0.10
+          raytrace_max_range: 8.5
+          inf_is_valid: True
+
+      inflation_layer:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        inflation_radius: 0.60          # 0.53m corner radius + ~0.07m soft buffer
+        cost_scaling_factor: 2.2        # Push away earlier across the 0.95m inflation band

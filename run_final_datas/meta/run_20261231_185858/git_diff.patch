@@ -1,0 +1,163 @@
+diff --git a/run_final.sh b/run_final.sh
+index 0fb3ad5..2f6f8f8 100755
+--- a/run_final.sh
++++ b/run_final.sh
+@@ -138,32 +138,34 @@ for abl in no_keep_nearby no_clear_view no_slowdown no_cmd_check; do
+ done
+ 
+ # Deferred methods last (fixed_long, prob_kl_now = 220 eps; appended to the same CSVs via --resume)
+-run_step "4/5 DEFERRED FIXED SUITE (10 x 2 x 10 = 200 eps, balanced by seed)" \
+-  ros2 run simulation eval_harness \
+-    --policies "$DEFERRED_POLICIES" \
+-    --scenarios "$FIXED_SCENS" \
+-    --seeds "$FINAL_SEEDS" \
+-    --balanced \
+-    --fresh-sim \
+-    --resume \
+-    --ep-log-dir "$LOG_DIR" \
+-    --sim-log "$SIM_LOG" \
+-    --trace-dir "$TRACE_DIR" \
+-    --out "$OUT_DIR/results_final_fixed.csv"
++for pol in fixed_long prob_kl_now; do
++  run_step "4/5 DEFERRED FIXED SUITE ($pol, 10 x 10 = 100 eps)" \
++    ros2 run simulation eval_harness \
++      --policies "$pol" \
++      --scenarios "$FIXED_SCENS" \
++      --seeds "$FINAL_SEEDS" \
++      --balanced \
++      --fresh-sim \
++      --resume \
++      --ep-log-dir "$LOG_DIR" \
++      --sim-log "$SIM_LOG" \
++      --trace-dir "$TRACE_DIR" \
++      --out "$OUT_DIR/results_final_fixed.csv"
+ 
+-run_step "5/5 DEFERRED RANDOM SUITE (10 x 2 = 20 eps, balanced by seed)" \
+-  ros2 run simulation eval_harness \
+-    --policies "$DEFERRED_POLICIES" \
+-    --random-suite \
+-    --allow-final \
+-    --seeds "$FINAL_SEEDS" \
+-    --balanced \
+-    --fresh-sim \
+-    --resume \
+-    --ep-log-dir "$LOG_DIR" \
+-    --sim-log "$SIM_LOG" \
+-    --trace-dir "$TRACE_DIR" \
+-    --out "$OUT_DIR/results_final_random.csv"
++  run_step "5/5 DEFERRED RANDOM SUITE ($pol, 10 eps)" \
++    ros2 run simulation eval_harness \
++      --policies "$pol" \
++      --random-suite \
++      --allow-final \
++      --seeds "$FINAL_SEEDS" \
++      --balanced \
++      --fresh-sim \
++      --resume \
++      --ep-log-dir "$LOG_DIR" \
++      --sim-log "$SIM_LOG" \
++      --trace-dir "$TRACE_DIR" \
++      --out "$OUT_DIR/results_final_random.csv"
++done
+ 
+ echo "=== DONE (860 planned episodes: 640 core+ablations, 220 deferred) ==="
+ sha256sum "$OUT_DIR"/*.csv > "$META_DIR/data_sha256sums.txt" 2>/dev/null || true
+diff --git a/src/simulation/simulation/eval_harness.py b/src/simulation/simulation/eval_harness.py
+index 1a85464..404641e 100644
+--- a/src/simulation/simulation/eval_harness.py
++++ b/src/simulation/simulation/eval_harness.py
+@@ -28,6 +28,7 @@ import subprocess
+ import sys
+ import threading
+ import time
++import traceback
+ from typing import Dict, List, Optional, Tuple
+ 
+ import numpy as np
+@@ -1397,7 +1398,31 @@ def main(args=None):
+                 cmd.extend(['--trace-dir', parsed.trace_dir])
+             if parsed.sim_log:
+                 cmd.extend(['--sim-log', parsed.sim_log])
+-            rc = subprocess.call(cmd)
++            worker_proc = subprocess.Popen(cmd, preexec_fn=os.setsid)
++            try:
++                rc = worker_proc.wait(timeout=420.0)
++            except subprocess.TimeoutExpired:
++                try:
++                    os.killpg(os.getpgid(worker_proc.pid), signal.SIGTERM)
++                    worker_proc.wait(timeout=3.0)
++                except Exception:
++                    try:
++                        os.killpg(os.getpgid(worker_proc.pid), signal.SIGKILL)
++                        worker_proc.wait(timeout=2.0)
++                    except Exception:
++                        pass
++                _kill_sim_procs()
++                _cleanup_orphan_fastrtps_shm()
++                if (policy, scen_label, seed, note_key) in load_resume_keys(out_path):
++                    _log_startup(
++                        f'[WORKER TIMEOUT AFTER SAVE] {policy}_{scen_label}_s{seed} '
++                        f'hung during exit after writing CSV row; continuing'
++                    )
++                    continue
++                _log_startup(
++                    f'[WORKER TIMEOUT] {policy}_{scen_label}_s{seed} exceeded 420s without saving CSV row'
++                )
++                raise SystemExit(124)
+             _kill_sim_procs()
+             _cleanup_orphan_fastrtps_shm()
+             if rc != 0:
+@@ -1481,6 +1506,7 @@ def main(args=None):
+             f'ekf_srv={node.ekf_set_pose_cli.service_is_ready()})'
+         )
+ 
++    worker_exit_code = 0
+     try:
+         need_initial_start = (parsed.calibrate_drift or not parsed.fresh_sim)
+         if need_initial_start:
+@@ -1602,12 +1628,44 @@ def main(args=None):
+                     f'[{row["notes"]}]',
+                     flush=True,
+                 )
++    except SystemExit as exc:
++        if isinstance(exc.code, int):
++            worker_exit_code = exc.code
++        elif exc.code is None:
++            worker_exit_code = 0
++        else:
++            worker_exit_code = 1
++        raise
++    except Exception:
++        worker_exit_code = 1
++        if parsed._worker:
++            traceback.print_exc()
++        raise
++    except BaseException:
++        worker_exit_code = 1
++        raise
+     finally:
++        _stop_sim()
+         try:
+             rclpy.shutdown()
+         except Exception:
+             pass
+-        _stop_sim()
++        try:
++            spin_thread.join(timeout=2.0)
++        except Exception:
++            pass
++        if not spin_thread.is_alive():
++            try:
++                node.destroy_node()
++            except Exception:
++                pass
++        if parsed._worker:
++            try:
++                sys.stdout.flush()
++                sys.stderr.flush()
++            except Exception:
++                pass
++            os._exit(worker_exit_code)
+ 
+ 
+ if __name__ == '__main__':

@@ -138,32 +138,34 @@ for abl in no_keep_nearby no_clear_view no_slowdown no_cmd_check; do
 done
 
 # Deferred methods last (fixed_long, prob_kl_now = 220 eps; appended to the same CSVs via --resume)
-run_step "4/5 DEFERRED FIXED SUITE (10 x 2 x 10 = 200 eps, balanced by seed)" \
-  ros2 run simulation eval_harness \
-    --policies "$DEFERRED_POLICIES" \
-    --scenarios "$FIXED_SCENS" \
-    --seeds "$FINAL_SEEDS" \
-    --balanced \
-    --fresh-sim \
-    --resume \
-    --ep-log-dir "$LOG_DIR" \
-    --sim-log "$SIM_LOG" \
-    --trace-dir "$TRACE_DIR" \
-    --out "$OUT_DIR/results_final_fixed.csv"
+for pol in fixed_long prob_kl_now; do
+  run_step "4/5 DEFERRED FIXED SUITE ($pol, 10 x 10 = 100 eps)" \
+    ros2 run simulation eval_harness \
+      --policies "$pol" \
+      --scenarios "$FIXED_SCENS" \
+      --seeds "$FINAL_SEEDS" \
+      --balanced \
+      --fresh-sim \
+      --resume \
+      --ep-log-dir "$LOG_DIR" \
+      --sim-log "$SIM_LOG" \
+      --trace-dir "$TRACE_DIR" \
+      --out "$OUT_DIR/results_final_fixed.csv"
 
-run_step "5/5 DEFERRED RANDOM SUITE (10 x 2 = 20 eps, balanced by seed)" \
-  ros2 run simulation eval_harness \
-    --policies "$DEFERRED_POLICIES" \
-    --random-suite \
-    --allow-final \
-    --seeds "$FINAL_SEEDS" \
-    --balanced \
-    --fresh-sim \
-    --resume \
-    --ep-log-dir "$LOG_DIR" \
-    --sim-log "$SIM_LOG" \
-    --trace-dir "$TRACE_DIR" \
-    --out "$OUT_DIR/results_final_random.csv"
+  run_step "5/5 DEFERRED RANDOM SUITE ($pol, 10 eps)" \
+    ros2 run simulation eval_harness \
+      --policies "$pol" \
+      --random-suite \
+      --allow-final \
+      --seeds "$FINAL_SEEDS" \
+      --balanced \
+      --fresh-sim \
+      --resume \
+      --ep-log-dir "$LOG_DIR" \
+      --sim-log "$SIM_LOG" \
+      --trace-dir "$TRACE_DIR" \
+      --out "$OUT_DIR/results_final_random.csv"
+done
 
 echo "=== DONE (860 planned episodes: 640 core+ablations, 220 deferred) ==="
 sha256sum "$OUT_DIR"/*.csv > "$META_DIR/data_sha256sums.txt" 2>/dev/null || true

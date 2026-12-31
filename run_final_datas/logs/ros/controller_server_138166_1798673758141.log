@@ -1,0 +1,53 @@
+[INFO] [1798673758.168802322] [controller_server]: 
+	controller_server lifecycle node launched. 
+	Waiting on external lifecycle transitions to activate
+	See https://design.ros2.org/articles/node_lifecycle.html for more information.
+[INFO] [1798673758.174963524] [controller_server]: Creating controller server
+[INFO] [1798673758.185626542] [local_costmap.local_costmap]: 
+	local_costmap lifecycle node launched. 
+	Waiting on external lifecycle transitions to activate
+	See https://design.ros2.org/articles/node_lifecycle.html for more information.
+[INFO] [1798673758.186473937] [local_costmap.local_costmap]: Creating Costmap
+[INFO] [1798673758.562668456] [controller_server]: Configuring controller interface
+[INFO] [1798673758.562946254] [controller_server]: getting goal checker plugins..
+[INFO] [1798673758.563358677] [controller_server]: Controller frequency set to 10.0000Hz
+[INFO] [1798673758.563403167] [local_costmap.local_costmap]: Configuring
+[INFO] [1798673758.572587453] [local_costmap.local_costmap]: Using plugin "obstacle_layer"
+[INFO] [1798673758.580025156] [local_costmap.local_costmap]: Subscribed to Topics: scan
+[INFO] [1798673758.593124881] [local_costmap.local_costmap]: Initialized plugin "obstacle_layer"
+[INFO] [1798673758.593171174] [local_costmap.local_costmap]: Using plugin "inflation_layer"
+[INFO] [1798673758.593970345] [local_costmap.local_costmap]: Initialized plugin "inflation_layer"
+[INFO] [1798673758.612511693] [controller_server]: Created progress_checker : progress_checker of type nav2_controller::SimpleProgressChecker
+[INFO] [1798673758.613124957] [controller_server]: Created goal checker : goal_checker of type nav2_controller::SimpleGoalChecker
+[INFO] [1798673758.613246669] [controller_server]: Controller Server has goal_checker  goal checkers available.
+[INFO] [1798673758.614129396] [controller_server]: Created controller : FollowPath of type nav2_mppi_controller::MPPIController
+[INFO] [1798673758.619142509] [controller_server]: Controller period is equal to model dt. Control sequence shifting is ON
+[INFO] [1798673758.620914612] [controller_server]: ConstraintCritic instantiated with 1 power and 4.000000 weight.
+[INFO] [1798673758.620945814] [controller_server]: Critic loaded : mppi::critics::ConstraintCritic
+[INFO] [1798673758.621867088] [controller_server]: InflationCostCritic instantiated with 1 power and 300.000000 / 0.015000 weights. Critic will collision check based on footprint cost.
+[INFO] [1798673758.621897825] [controller_server]: Critic loaded : mppi::critics::CostCritic
+[INFO] [1798673758.622093298] [controller_server]: GoalCritic instantiated with 1 power and 8.000000 weight.
+[INFO] [1798673758.622103679] [controller_server]: Critic loaded : mppi::critics::GoalCritic
+[INFO] [1798673758.622261954] [controller_server]: GoalAngleCritic instantiated with 1 power, 1.500000 weight, and 0.500000 angular threshold.
+[INFO] [1798673758.622271579] [controller_server]: Critic loaded : mppi::critics::GoalAngleCritic
+[INFO] [1798673758.622589849] [controller_server]: ReferenceTrajectoryCritic instantiated with 1 power and 4.000000 weight
+[INFO] [1798673758.622601417] [controller_server]: Critic loaded : mppi::critics::PathAlignCritic
+[INFO] [1798673758.622805214] [controller_server]: Critic loaded : mppi::critics::PathFollowCritic
+[INFO] [1798673758.623255295] [controller_server]: PreferForwardCritic instantiated with 1 power and 5.000000 weight.
+[INFO] [1798673758.623275531] [controller_server]: Critic loaded : mppi::critics::PreferForwardCritic
+[INFO] [1798673758.623930604] [controller_server]: PathAngleCritic instantiated with 1 power and 4.000000 weight. Reversing not allowed.
+[INFO] [1798673758.623943719] [controller_server]: Critic loaded : mppi::critics::PathAngleCritic
+[INFO] [1798673758.624125468] [controller_server]: TwirlingCritic instantiated with 1 power and 1.500000 weight.
+[INFO] [1798673758.624131392] [controller_server]: Critic loaded : mppi::critics::TwirlingCritic
+[INFO] [1798673758.627358111] [controller_server]: LaneCrossCritic initialized (weight=50.00, power=1, step=2)
+[INFO] [1798673758.627388283] [controller_server]: Critic loaded : mppi::critics::LaneCrossCritic
+[INFO] [1798673758.630077100] [controller_server]: LaneInfluenceCritic initialized (last/read-only, temp=0.300, gamma=0.00135)
+[INFO] [1798673758.630101898] [controller_server]: Critic loaded : mppi::critics::LaneInfluenceCritic
+[INFO] [1798673758.633219819] [controller_server]: Optimizer reset
+[INFO] [1798673758.635468126] [MPPIController]: Configured MPPI Controller: FollowPath
+[INFO] [1798673758.635486738] [controller_server]: Controller Server has FollowPath  controllers available.
+[INFO] [1798673802.884861265] [rclcpp]: signal_handler(SIGINT/SIGTERM)
+[INFO] [1798673802.885095321] [controller_server]: Running Nav2 LifecycleNode rcl preshutdown (controller_server)
+[INFO] [1798673802.885264790] [controller_server]: Cleaning up
+[INFO] [1798673802.885477354] [MPPIController]: Cleaned up MPPI Controller: FollowPath
+[INFO] [1798673802.886274224] [local_costmap.local_costmap]: Cleaning up
